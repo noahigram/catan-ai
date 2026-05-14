@@ -480,23 +480,49 @@ def main() -> None:
     parser.add_argument("--delay", type=float, default=None,
                         help="Seconds between frames (default: 0.5 for random, 0 for LLM)")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--rl", metavar="CHECKPOINT", default=None,
+                        help="Path to RL policy .pt checkpoint")
+    parser.add_argument("--rl-seats", type=int, nargs="+", default=[0],
+                        help="Seat indices (0-3) to assign to the RL agent (default: 0)")
     args = parser.parse_args()
 
     seed: int = args.seed
     model: Optional[str] = args.model
     port: int = args.port
-    delay: float = args.delay if args.delay is not None else (0.0 if model else 0.5)
+    rl_checkpoint: Optional[str] = args.rl
+    rl_seats: list = args.rl_seats if rl_checkpoint else []
+    delay: float = args.delay if args.delay is not None else (0.0 if (model or rl_checkpoint) else 0.5)
 
     game = CatanGame(seed=seed)
 
+    # Build per-seat agents
+    from agents import RandomAgent
+    agents = [RandomAgent(pid=i, seed=seed * 17 + i * 31) for i in range(4)]
+
+    if rl_checkpoint:
+        from rl_policy import CatanPolicy, FEATURE_DIM
+        from rl_agent import RLAgent
+        policy = CatanPolicy.load(rl_checkpoint, input_dim=FEATURE_DIM, hidden=128)
+        for seat in rl_seats:
+            agents[seat] = RLAgent(pid=seat, policy=policy, training=False)
+        print(f"  RL seats: {rl_seats}  checkpoint: {rl_checkpoint}")
+
     if model:
         from llm_agent import OllamaAgent
-        agents = [OllamaAgent(pid=i, model=model) for i in range(4)]
-        print(f"  Agents: LLM ({model})")
-    else:
-        from agents import RandomAgent
-        agents = [RandomAgent(pid=i, seed=seed * 17 + i * 31) for i in range(4)]
-        print(f"  Agents: random  |  delay: {delay}s/frame")
+        for i in range(4):
+            if i not in rl_seats:
+                agents[i] = OllamaAgent(pid=i, model=model)
+        print(f"  LLM seats: {[i for i in range(4) if i not in rl_seats]}  model: {model}")
+
+    seat_desc = []
+    for i in range(4):
+        if i in rl_seats:
+            seat_desc.append(f"P{i}:RL")
+        elif model:
+            seat_desc.append(f"P{i}:LLM")
+        else:
+            seat_desc.append(f"P{i}:heuristic")
+    print(f"  Lineup: {', '.join(seat_desc)}  |  delay: {delay}s/frame")
 
     state = GameState()
     stop_event = threading.Event()

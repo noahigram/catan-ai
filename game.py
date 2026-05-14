@@ -56,6 +56,9 @@ class Player:
     num_roads: int = 0
     vp_from_dev_cards: int = 0
     order_roll: Optional[int] = None
+    knights_played: int = 0
+    has_longest_road: bool = False
+    has_largest_army: bool = False
 
     def resource_count(self) -> int:
         return sum(self.hand.values())
@@ -80,7 +83,12 @@ class Player:
                     vp += 2
                 elif v.building == "settlement":
                     vp += 1
-        return vp + self.vp_from_dev_cards
+        vp += self.vp_from_dev_cards
+        if self.has_longest_road:
+            vp += 2
+        if self.has_largest_army:
+            vp += 2
+        return vp
 
 
 # ── CatanGame ─────────────────────────────────────────────────────────────────
@@ -142,6 +150,10 @@ class CatanGame:
         # Dev deck
         self._dev_deck: List[DevCard] = _DEV_DECK_COMPOSITION[:]
         self._rng.shuffle(self._dev_deck)
+
+        # Achievement card holders
+        self._longest_road_holder: Optional[int] = None
+        self._largest_army_holder: Optional[int] = None
 
     # ── Properties ───────────────────────────────────────────────────────────
 
@@ -473,6 +485,8 @@ class CatanGame:
 
         p.deduct(_ROAD_COST)
         p.num_roads += 1
+        self._update_longest_road(pid)
+        self._check_win(pid)
         return ActionResult(ok=True, data={"eid": eid})
 
     def buy_dev_card(self, pid: int) -> ActionResult:
@@ -506,9 +520,17 @@ class CatanGame:
         p.dev_cards.remove(card)
         p.dev_card_played_this_turn = True
 
+        if card == DevCard.KNIGHT:
+            p.knights_played += 1
+            self._update_largest_army(pid)
+            self._check_win(pid)
+            self.phase = Phase.MOVE_ROBBER
+            return ActionResult(ok=True, data={"card": "knight"})
+
         if card == DevCard.VICTORY_POINT:
             p.vp_from_dev_cards += 1
             self._check_win(pid)
+            return ActionResult(ok=True, data={"card": card.value})
 
         return ActionResult(ok=True, data={"card": card.value, "effect": "stub – no effect yet"})
 
@@ -569,6 +591,8 @@ class CatanGame:
             "dev_deck_remaining": len(self._dev_deck),
             "robber_tile": self.board.robber_tile,
             "winner": self.winner.pid if self.winner else None,
+            "longest_road_holder": self._longest_road_holder,
+            "largest_army_holder": self._largest_army_holder,
             "players": [
                 {
                     "pid": p.pid,
@@ -581,6 +605,9 @@ class CatanGame:
                     "num_roads": p.num_roads,
                     "dev_cards_count": len(p.dev_cards),
                     "dev_cards_bought_this_turn": p.dev_cards_bought_this_turn,
+                    "knights_played": p.knights_played,
+                    "has_longest_road": p.has_longest_road,
+                    "has_largest_army": p.has_largest_army,
                 }
                 for p in self.players
             ],
@@ -708,3 +735,73 @@ class CatanGame:
     def _check_win(self, pid: int) -> None:
         if self.players[pid].victory_points(self.board) >= _WIN_VP:
             self.phase = Phase.GAME_OVER
+
+    # ── Achievement card helpers ───────────────────────────────────────────────
+
+    def _longest_road_for_player(self, pid: int) -> int:
+        """DFS to find the longest continuous road path for a player."""
+        player_edges = {
+            eid for eid, e in self.board.edges.items()
+            if e.road and e.player == pid
+        }
+        if not player_edges:
+            return 0
+
+        def dfs(vid: int, used: set) -> int:
+            best = 0
+            for eid in self.board.vertices[vid].adjacent_edges:
+                if eid not in player_edges or eid in used:
+                    continue
+                e = self.board.edges[eid]
+                nxt = e.v2 if e.v1 == vid else e.v1
+                nxt_v = self.board.vertices[nxt]
+                used.add(eid)
+                if nxt_v.building is not None and nxt_v.player != pid:
+                    length = 1  # blocked by opponent — count edge but cannot continue
+                else:
+                    length = 1 + dfs(nxt, used)
+                best = max(best, length)
+                used.discard(eid)
+            return best
+
+        best = 0
+        seen: set = set()
+        for eid in player_edges:
+            e = self.board.edges[eid]
+            for vid in (e.v1, e.v2):
+                if vid not in seen:
+                    seen.add(vid)
+                    best = max(best, dfs(vid, set()))
+        return best
+
+    def _update_longest_road(self, pid: int) -> None:
+        """Transfer Longest Road card after pid places a road."""
+        my_len = self._longest_road_for_player(pid)
+        current = self._longest_road_holder
+
+        if current is None:
+            if my_len >= 5:
+                self.players[pid].has_longest_road = True
+                self._longest_road_holder = pid
+        elif current != pid:
+            holder_len = self._longest_road_for_player(current)
+            if my_len > holder_len:
+                self.players[current].has_longest_road = False
+                self.players[pid].has_longest_road = True
+                self._longest_road_holder = pid
+
+    def _update_largest_army(self, pid: int) -> None:
+        """Transfer Largest Army card after pid plays a knight."""
+        my_count = self.players[pid].knights_played
+        current = self._largest_army_holder
+
+        if current is None:
+            if my_count >= 3:
+                self.players[pid].has_largest_army = True
+                self._largest_army_holder = pid
+        elif current != pid:
+            holder_count = self.players[current].knights_played
+            if my_count > holder_count:
+                self.players[current].has_largest_army = False
+                self.players[pid].has_largest_army = True
+                self._largest_army_holder = pid
