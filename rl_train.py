@@ -3,21 +3,138 @@ from __future__ import annotations
 
 import argparse
 import csv
+import math
 import os
 import random
 import sys
 import time
-from typing import List, Optional, Tuple
+from collections import defaultdict
+from typing import Dict, List, Optional, Tuple
 
 import torch
 import torch.nn.utils as nn_utils
+from torch.distributions import Categorical
 
 from agents import RandomAgent
 from heuristic_agent import HeuristicAgent
 from game import CatanGame, Phase
-from rl_policy import CatanPolicy, FEATURE_DIM
+from rl_policy import CatanPolicy, FEATURE_DIM, N_ACTIONS
+from rl_gnn import GNNCatanPolicy
 from rl_agent import RLAgent
 from curriculum import CurriculumConfig, CurriculumScheduler
+
+# ── Entropy floor hyperparameters (training only) ────────────────────────────
+# Vertex floor uses a NORMALISED threshold: H / log(avg_mask_size) < floor triggers.
+# The old absolute threshold (0.75*log(54)=2.99) always fired because avg_mask≈1.6,
+# making max achievable entropy only log(1.6)≈0.47. Fixed by data at ep 38k.
+VERTEX_ENT_LAMBDA:     float = 0.05
+VERTEX_ENT_NORM_FLOOR: float = 0.30   # H_norm < 0.30 → collapsing (data shows ~0.45–0.51)
+
+TYPE_ENT_THRESHOLD:   float = 0.60 * math.log(N_ACTIONS)     # ≈ 1.44 for 11 types
+TYPE_ENT_LAMBDA:      float = 0.10   # raised from 0.03: BC fine-tuning needs stronger floor
+KL_LAMBDA:            float = 1.0    # weight for KL(live || bc_reference) regularisation
+
+# ── Mini-batch accumulation ───────────────────────────────────────────────────
+BATCH_EPISODES: int = 12   # episodes to accumulate before each gradient update
+
+# ── ε-Greedy heuristic teacher ────────────────────────────────────────────────
+EPS_RAMP_STEPS: int = 25_000   # episodes to decay epsilon from 1.0 → 0.0
+
+
+def epsilon_schedule(ep: int, ramp_steps: int = EPS_RAMP_STEPS) -> float:
+    """Linear decay from 1.0 → 0.0 over ramp_steps episodes."""
+    return max(0.0, 1.0 - ep / max(ramp_steps, 1))
+
+
+# ── Metrics aggregator ────────────────────────────────────────────────────────
+
+class MetricsAggregator:
+    """Collects per-episode metrics and update-info dicts over a checkpoint window.
+
+    Call record() after each training step, build_report() at each eval
+    checkpoint, then reset() to start the next window.
+    """
+
+    def __init__(self) -> None:
+        self._episodes:    List[dict] = []
+        self._update_info: List[dict] = []
+
+    def record_episode(self, ep_metrics: dict) -> None:
+        """Call after every episode (every game)."""
+        self._episodes.append(ep_metrics)
+
+    def record_update(self, update_info: dict) -> None:
+        """Call after every gradient step (every BATCH_EPISODES games)."""
+        self._update_info.append(update_info)
+
+    def record(self, ep_metrics: dict, update_info: dict) -> None:
+        """Legacy single-call interface (kept for compatibility)."""
+        self._episodes.append(ep_metrics)
+        self._update_info.append(update_info)
+
+    def reset(self) -> None:
+        self._episodes.clear()
+        self._update_info.clear()
+
+    def build_report(self) -> Dict[str, float]:
+        """Aggregate scalar metrics across the window. Returns flat dict of means."""
+        if not self._episodes:
+            return {}
+
+        report: Dict[str, float] = {}
+
+        # Episode metrics (floats and ints only)
+        numeric_keys = [k for k, v in self._episodes[0].items()
+                        if isinstance(v, (int, float))]
+        for k in numeric_keys:
+            vals = [ep[k] for ep in self._episodes]
+            report[k] = sum(vals) / len(vals)
+
+        # Update-info metrics
+        if self._update_info:
+            ui_keys = [k for k, v in self._update_info[0].items()
+                       if isinstance(v, float)]
+            for k in ui_keys:
+                vals = [u.get(k, 0.0) for u in self._update_info]
+                report[f"train_{k}"] = sum(vals) / len(vals)
+                if len(vals) > 1:
+                    mean = report[f"train_{k}"]
+                    report[f"train_{k}_std"] = math.sqrt(
+                        sum((v - mean) ** 2 for v in vals) / len(vals)
+                    )
+
+        return report
+
+    @staticmethod
+    def print_report(report: Dict[str, float]) -> None:
+        print("\n  === Policy Diagnostics ===")
+        type_n2 = report.get("type_ent_norm2", 0)
+        v_n2    = report.get("vertex_ent_norm2", 0)
+        e_n2    = report.get("edge_ent_norm2", 0)
+        print(f"  Type   ent (norm2):   {type_n2:.3f}"
+              f"  [mask≈{report.get('type_avg_mask', 0):.1f}]"
+              f"  {'⚠ COLLAPSING' if type_n2 < 0.30 else 'ok'}")
+        print(f"  Vertex ent (norm2):   {v_n2:.3f}"
+              f"  [mask≈{report.get('vertex_avg_mask', 0):.1f}  util={report.get('head_util_vertex', 0):.2f}]"
+              f"  {'⚠ COLLAPSING' if v_n2 < 0.30 and report.get('head_util_vertex', 0) > 0.05 else 'ok'}")
+        print(f"  Edge   ent (norm2):   {e_n2:.3f}"
+              f"  [mask≈{report.get('edge_avg_mask', 0):.1f}  util={report.get('head_util_edge', 0):.2f}]"
+              f"  {'⚠ COLLAPSING' if e_n2 < 0.30 and report.get('head_util_edge', 0) > 0.05 else 'ok'}")
+        print(f"  Head util  V={report.get('head_util_vertex', 0):.2f}"
+              f"  E={report.get('head_util_edge', 0):.2f}"
+              f"  W={report.get('head_util_want', 0):.2f}")
+        print(f"  Unique vertex ratio:  {report.get('unique_vertex_ratio', 0):.3f}")
+        print(f"  Unique edge ratio:    {report.get('unique_edge_ratio', 0):.3f}")
+        print(f"  Action diversity:     {report.get('action_diversity', 0):.1f} / 11")
+        if "train_mean_advantage" in report:
+            print(f"  Mean advantage:       {report['train_mean_advantage']:.4f}"
+                  f"  (std={report.get('train_std_advantage', 0):.4f})")
+            print(f"  Actor loss:           {report.get('train_actor_loss', 0):.4f}")
+            print(f"  Critic loss:          {report.get('train_critic_loss', 0):.4f}")
+            print(f"  Entropy bonus:        {report.get('train_entropy_bonus', 0):.4f}")
+            print(f"  Type floor loss:      {report.get('train_type_floor_loss', 0):.4f}")
+            print(f"  Vertex floor loss:    {report.get('train_vertex_floor_loss', 0):.4f}")
+        print()
 
 
 # ── Opponent pool builder ─────────────────────────────────────────────────────
@@ -86,11 +203,13 @@ def run_one_game(
     opponents: List,
     training: bool = True,
     gamma: float = 0.99,
+    epsilon: float = 0.0,
 ) -> Tuple[bool, RLAgent]:
     """Play one full game: RL (seat 0) vs the provided opponent agents.
     Returns (rl_won, rl_agent_with_episode_buffer)."""
     game = CatanGame(seed=seed)
     rl = RLAgent(pid=0, policy=policy, training=training, gamma=gamma)
+    rl.epsilon = epsilon
     agents = [rl, *opponents]
 
     def all_act(pid_list):
@@ -107,14 +226,20 @@ def run_one_game(
         if game.active_player:
             agents[game.active_player.pid].act(game)
 
+    # Snapshot post-setup state so reward deltas start from here, not from 0
+    if training:
+        rl.initialize_reward_state(game)
+
     # Main loop
     MAX_STEPS = 3000
     steps = 0
+    n_turns = 0   # counts completed full turns (ROLL phases)
     while game.phase != Phase.GAME_OVER and steps < MAX_STEPS:
         steps += 1
         phase = game.phase
 
         if phase == Phase.ROLL:
+            n_turns += 1
             agents[game.active_player.pid].act(game)
 
         elif phase == Phase.DISCARD:
@@ -132,23 +257,56 @@ def run_one_game(
                 rl.record_step_reward(game)
 
     won = game.winner is not None and game.winner.pid == 0
-    return won, rl, game
+    return won, rl, game, n_turns
 
 
 
 # ── REINFORCE update ──────────────────────────────────────────────────────────
 
+# ── PPO hyperparameters ───────────────────────────────────────────────────────
+PPO_EPOCHS:       int   = 4     # gradient steps per collected batch
+CLIP_EPS:         float = 0.2   # probability ratio clip bound
+N_STEP_RETURNS:   int   = 20    # bootstrap horizon; reduces critic noise vs full MC
+SNAPSHOT_EVERY:   int   = 5_000 # save a frozen self-play snapshot every N episodes
+SNAPSHOT_POOL_MAX: int  = 5     # keep at most this many snapshots in memory
+SELF_PLAY_ALPHA:  float = 0.3   # probability of RL_SNAPSHOT for non-heuristic slots
+
+
 def compute_returns(rewards: List[float], gamma: float) -> torch.Tensor:
+    """Full Monte Carlo returns (kept for backward compat; ppo_update uses n-step)."""
     returns = []
     G = 0.0
     for r in reversed(rewards):
         G = r + gamma * G
         returns.insert(0, G)
-    t = torch.tensor(returns, dtype=torch.float32)
-    # Normalize for stability (skip if only 1 step)
-    if len(t) > 1:
-        t = (t - t.mean()) / (t.std() + 1e-8)
-    return t
+    return torch.tensor(returns, dtype=torch.float32)
+
+
+def compute_nstep_returns(
+    rewards: List[float],
+    values:  torch.Tensor,   # (T,) detached value estimates for bootstrapping
+    gamma:   float,
+    n:       int = N_STEP_RETURNS,
+) -> torch.Tensor:
+    """n-step bootstrapped returns.
+
+    G_t = r_t + γr_{t+1} + … + γ^{n-1}r_{t+n-1} + γ^n V(s_{t+n})
+
+    Episode boundaries within the concatenated batch are not tracked; the
+    ~1% of steps within n steps of a boundary get a slightly wrong bootstrap,
+    which is an acceptable approximation for batch sizes of ~1200 steps.
+    """
+    T = len(rewards)
+    returns = torch.zeros(T)
+    for t in range(T):
+        G = 0.0
+        horizon = min(n, T - t)
+        for k in range(horizon):
+            G += (gamma ** k) * rewards[t + k]
+        if t + n < T:
+            G += (gamma ** n) * values[t + n].item()
+        returns[t] = G
+    return returns
 
 
 def reinforce_update(
@@ -157,52 +315,322 @@ def reinforce_update(
     values: List[torch.Tensor],
     rewards: List[float],
     gamma: float,
+    entropies: Optional[List[torch.Tensor]] = None,
+    vertex_ents: Optional[List[torch.Tensor]] = None,
+    type_ents: Optional[List[torch.Tensor]] = None,
+    vertex_avg_mask: float = 2.0,
     entropy_coef: float = 0.01,
-    value_coef: float = 0.5,
-) -> float:
-    """One REINFORCE-with-baseline gradient step. Returns scalar loss."""
+    value_coef: float = 0.1,
+    # KL regularisation against a frozen BC reference policy
+    policy: Optional["CatanPolicy"] = None,
+    bc_ref_policy: Optional["CatanPolicy"] = None,
+    states: Optional[List[torch.Tensor]] = None,
+) -> Dict[str, float]:
+    """REINFORCE-with-baseline gradient step over a mini-batch of episodes.
+
+    Accepts concatenated sequences from BATCH_EPISODES episodes.
+    Optional KL regularisation anchors the live policy to a frozen BC reference,
+    preventing catastrophic forgetting of the behavioural-cloning prior.
+    Returns a dict with loss breakdown for diagnostic logging.
+    """
+    _zero = {"loss": 0.0, "actor_loss": 0.0, "critic_loss": 0.0,
+             "entropy_bonus": 0.0, "vertex_floor_loss": 0.0, "type_floor_loss": 0.0,
+             "kl_loss": 0.0,
+             "mean_advantage": 0.0, "std_advantage": 0.0,
+             "mean_value": 0.0, "mean_return": 0.0}
     if not log_probs:
-        return 0.0
+        return _zero
 
     returns = compute_returns(rewards, gamma)
     lp = torch.stack(log_probs)
     v  = torch.stack(values)
 
-    advantages = (returns - v.detach())
+    advantages = returns - v.detach()
+    if len(advantages) > 1:
+        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
     actor_loss  = -(lp * advantages).mean()
     critic_loss = ((returns - v) ** 2).mean()
-    # Entropy bonus to encourage exploration
-    entropy = -lp.exp().clamp(1e-9).log().mul(lp.exp()).mean()
-    loss = actor_loss + value_coef * critic_loss - entropy_coef * entropy
+
+    if entropies:
+        entropy = torch.stack(entropies).mean()
+    else:
+        entropy = -lp.exp().clamp(1e-9).log().mul(lp.exp()).mean()
+
+    entropy_bonus = entropy_coef * entropy
+    loss = actor_loss + value_coef * critic_loss - entropy_bonus
+
+    # Type-head entropy floor — prevents type distribution collapsing to end_turn.
+    # Threshold uses full N_ACTIONS count intentionally: pushes exploration into
+    # legal types other than end_turn even when the mask is tight.
+    type_floor_loss = torch.tensor(0.0)
+    if type_ents:
+        type_ent_mean = torch.stack(type_ents).mean()
+        type_shortfall = TYPE_ENT_THRESHOLD - type_ent_mean
+        if type_shortfall.item() > 0:
+            type_floor_loss = TYPE_ENT_LAMBDA * type_shortfall
+            loss = loss + type_floor_loss
+
+    # Vertex entropy floor — normalised: H / log(avg_mask) must stay above VERTEX_ENT_NORM_FLOOR.
+    # The old absolute threshold (2.99) always fired because avg_mask≈1.6 → max H≈0.47.
+    # Now threshold = VERTEX_ENT_NORM_FLOOR * log(avg_mask), which is actually achievable.
+    vertex_floor_loss = torch.tensor(0.0)
+    if vertex_ents:
+        vert_ent_mean   = torch.stack(vertex_ents).mean()
+        norm_threshold  = VERTEX_ENT_NORM_FLOOR * math.log(max(vertex_avg_mask, 2.0))
+        shortfall       = norm_threshold - vert_ent_mean
+        if shortfall.item() > 0:
+            vertex_floor_loss = VERTEX_ENT_LAMBDA * shortfall
+            loss = loss + vertex_floor_loss
+
+    # KL regularisation — anchors live policy to frozen BC reference.
+    # Prevents catastrophic forgetting when fine-tuning after behavioural cloning.
+    # KL(live || ref) is computed over the type head on all batch states.
+    kl_loss = torch.tensor(0.0)
+    if policy is not None and bc_ref_policy is not None and states:
+        states_t = torch.stack(states)                           # (N, FEATURE_DIM)
+        with torch.no_grad():
+            ref_logits, _, _ = bc_ref_policy.forward_type(states_t)
+        live_logits, _, _ = policy.forward_type(states_t)       # grad enabled
+        live_log_p = torch.log_softmax(live_logits, dim=-1)
+        ref_log_p  = torch.log_softmax(ref_logits,  dim=-1)
+        kl_loss    = (live_log_p.exp() * (live_log_p - ref_log_p)).sum(dim=-1).mean()
+        loss       = loss + KL_LAMBDA * kl_loss
 
     optimizer.zero_grad()
     loss.backward()
-    nn_utils.clip_grad_norm_(
-        [p for p in optimizer.param_groups[0]["params"]], max_norm=0.5
-    )
+    # Clip actor and critic parameter groups independently so the critic's
+    # larger raw gradients don't crowd out the actor during joint clipping.
+    nn_utils.clip_grad_norm_(optimizer.param_groups[0]["params"], max_norm=0.5)   # actor
+    if len(optimizer.param_groups) > 1:
+        nn_utils.clip_grad_norm_(optimizer.param_groups[1]["params"], max_norm=1.0)  # critic
     optimizer.step()
-    return loss.item()
+    adv_std = advantages.std().item() if len(advantages) > 1 else 0.0
+    return {
+        "loss":                loss.item(),
+        "actor_loss":          actor_loss.item(),
+        "critic_loss":         critic_loss.item(),
+        "entropy_bonus":       entropy_bonus.item(),
+        "type_floor_loss":     type_floor_loss.item(),
+        "vertex_floor_loss":   vertex_floor_loss.item(),
+        "kl_loss":             kl_loss.item(),
+        "mean_advantage":      advantages.mean().item(),
+        "std_advantage":       adv_std,
+        "mean_value":          v.mean().item(),
+        "mean_return":         returns.mean().item(),
+    }
+
+
+# ── PPO update ────────────────────────────────────────────────────────────────
+
+def ppo_update(
+    policy,
+    optimizer: torch.optim.Optimizer,
+    ppo_data:      dict,           # accumulated per-step trajectory data
+    old_log_probs: List[torch.Tensor],
+    old_values:    List[torch.Tensor],
+    rewards:       List[float],
+    gamma:         float,
+    clip_eps:      float = CLIP_EPS,
+    ppo_epochs:    int   = PPO_EPOCHS,
+    entropy_coef:  float = 0.01,
+    value_coef:    float = 0.1,
+) -> Dict[str, float]:
+    """PPO-clip update.  K gradient steps on the same collected batch.
+
+    Clipping prevents any single batch from shifting the type distribution
+    more than clip_eps — the mechanism that prevents catastrophic forgetting
+    of the BC prior under REINFORCE.
+    """
+    if not old_log_probs:
+        return {"loss": 0.0, "actor_loss": 0.0, "critic_loss": 0.0,
+                "entropy_bonus": 0.0, "type_floor_loss": 0.0,
+                "vertex_floor_loss": 0.0, "kl_loss": 0.0, "clip_frac": 0.0,
+                "mean_advantage": 0.0, "std_advantage": 0.0,
+                "mean_value": 0.0, "mean_return": 0.0}
+
+    old_lp = torch.stack(old_log_probs).detach()
+    old_v  = torch.stack(old_values).detach()
+    # n-step bootstrapped returns: much lower variance than full MC
+    returns    = compute_nstep_returns(rewards, old_v, gamma, n=N_STEP_RETURNS)
+    advantages = returns - old_v
+    if len(advantages) > 1:
+        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+
+    N = len(old_log_probs)
+    states          = ppo_data["states"]           # List[Tensor] x_global
+    type_idxs       = ppo_data["type_idxs"]        # List[int]
+    param_idxs      = ppo_data["param_idxs"]        # List[int]  (-1=no param)
+    param_keys      = ppo_data["param_keys"]        # List[str|None]
+    type_masks_list = ppo_data["type_masks"]        # List[Tensor (11,)]
+    param_masks_list= ppo_data["param_masks"]       # List[Tensor|None]
+    gnn_tf          = ppo_data.get("gnn_tile_feats", [])
+    gnn_vf          = ppo_data.get("gnn_vertex_feats", [])
+    is_gnn          = len(gnn_tf) == N
+
+    # Stack type masks for vectorised masking
+    type_masks_t = torch.stack(type_masks_list)      # (N, 11) bool
+
+    if is_gnn:
+        from rl_gnn import get_topology
+        topo     = get_topology()
+        x_batch  = torch.stack(states)
+        tf_batch = torch.stack(gnn_tf)
+        vf_batch = torch.stack(gnn_vf)
+    else:
+        x_batch = torch.stack(states)
+
+    last_info: Dict[str, float] = {}
+
+    for _ in range(ppo_epochs):
+        # ── Batched Phase 1: backbone + type head ─────────────────────────────
+        if is_gnn:
+            h_batch, val_batch, v_emb_batch, tf_out = policy.encode_batch(
+                x_batch, tf_batch, vf_batch, topo
+            )
+        else:
+            h_batch, val_batch, _, _ = policy.encode_batch(x_batch)
+            v_emb_batch = None
+
+        # Type log-probs (vectorised)
+        type_logits_batch = policy.type_head(h_batch)             # (N, 11)
+        type_logits_batch = type_logits_batch.masked_fill(~type_masks_t, float("-inf"))
+        type_log_probs    = torch.log_softmax(type_logits_batch, dim=-1)  # (N, 11)
+        type_idxs_t       = torch.tensor(type_idxs, dtype=torch.long)
+        type_lp_batch     = type_log_probs[torch.arange(N), type_idxs_t]  # (N,)
+
+        # Parameter log-probs (per spatial head, vectorised by head type)
+        param_lp_batch = torch.zeros(N)
+
+        for head_key, head_dim in [("vertex", 54), ("edge", 72), ("tile", 19),
+                                    ("want", 5), ("victim", 4)]:
+            idx = [i for i in range(N) if param_keys[i] == head_key and param_idxs[i] >= 0]
+            if not idx:
+                continue
+            idx_t  = torch.tensor(idx, dtype=torch.long)
+            pi_t   = torch.tensor([param_idxs[i] for i in idx], dtype=torch.long)
+            pm_t   = torch.stack([param_masks_list[i] for i in idx])  # (M, head_dim)
+            ti_sub = [type_idxs[i] for i in idx]
+
+            if head_key in ("vertex", "edge", "tile") and is_gnn:
+                v_sub = v_emb_batch[idx_t]                             # (M, 54, 32)
+                # Batch-score each head
+                act_embs = policy.action_embedding(torch.tensor(ti_sub))  # (M, 16)
+                if head_key == "vertex":
+                    te = act_embs.unsqueeze(1).expand(-1, 54, -1)
+                    logits = policy.vertex_scorer(torch.cat([v_sub, te], dim=-1)).squeeze(-1)
+                elif head_key == "edge":
+                    e_v1 = v_sub[:, topo.edge_v1, :]   # (M, 72, 32)
+                    e_v2 = v_sub[:, topo.edge_v2, :]
+                    e_emb = (e_v1 + e_v2) / 2.0
+                    te = act_embs.unsqueeze(1).expand(-1, 72, -1)
+                    logits = policy.edge_scorer(torch.cat([e_emb, te], dim=-1)).squeeze(-1)
+                else:  # tile
+                    tf_sub = tf_out[idx_t]             # (M, 19, 8)
+                    te = act_embs.unsqueeze(1).expand(-1, 19, -1)
+                    logits = policy.tile_scorer(torch.cat([tf_sub, te], dim=-1)).squeeze(-1)
+            else:
+                # Non-spatial head (want/victim) or MLP spatial: per-sample forward
+                logits_list = []
+                for i in idx:
+                    if is_gnn:
+                        lgt = policy.forward_param(
+                            h_batch[i], v_emb_batch[i], tf_out[i], type_idxs[i], topo
+                        )
+                    else:
+                        lgt = policy.forward_param(h_batch[i], type_idxs[i])
+                    logits_list.append(lgt if lgt is not None else torch.zeros(head_dim))
+                logits = torch.stack(logits_list)  # (M, head_dim)
+
+            logits = logits.masked_fill(~pm_t, float("-inf"))
+            lp     = torch.log_softmax(logits, dim=-1)
+            param_lp_batch[idx_t] = lp[torch.arange(len(idx)), pi_t]
+
+        new_lp = type_lp_batch + param_lp_batch                      # (N,)
+
+        # ── PPO clip ─────────────────────────────────────────────────────────
+        ratio  = torch.exp(new_lp - old_lp)
+        surr1  = ratio * advantages
+        surr2  = ratio.clamp(1 - clip_eps, 1 + clip_eps) * advantages
+        actor_loss  = -torch.min(surr1, surr2).mean()
+        critic_loss = ((returns - val_batch) ** 2).mean()
+        clip_frac   = ((ratio - 1).abs() > clip_eps).float().mean().item()
+
+        # Entropy from NEW policy (fresh each epoch — no stale-graph issue)
+        new_type_entropy = Categorical(
+            logits=type_logits_batch.masked_fill(~type_masks_t, float("-inf"))
+        ).entropy().mean()
+        entropy_bonus = entropy_coef * new_type_entropy
+
+        loss = actor_loss + value_coef * critic_loss - entropy_bonus
+
+        # Type floor loss (uses fresh entropy computed above)
+        type_floor_loss = torch.tensor(0.0)
+        t_shortfall = TYPE_ENT_THRESHOLD - new_type_entropy
+        if t_shortfall.item() > 0:
+            type_floor_loss = TYPE_ENT_LAMBDA * t_shortfall
+            loss = loss + type_floor_loss
+
+        # Vertex floor loss: skip in PPO (entropy comes via per-step re-computation;
+        # vertex spatial entropy is naturally preserved by clipping, not a separate floor)
+        vertex_floor_loss = torch.tensor(0.0)
+
+        optimizer.zero_grad()
+        loss.backward()
+        nn_utils.clip_grad_norm_(optimizer.param_groups[0]["params"], max_norm=0.5)
+        if len(optimizer.param_groups) > 1:
+            nn_utils.clip_grad_norm_(optimizer.param_groups[1]["params"], max_norm=1.0)
+        optimizer.step()
+
+        adv_std = advantages.std().item() if N > 1 else 0.0
+        last_info = {
+            "loss":              loss.item(),
+            "actor_loss":        actor_loss.item(),
+            "critic_loss":       critic_loss.item(),
+            "entropy_bonus":     entropy_bonus.item(),
+            "type_floor_loss":   type_floor_loss.item(),
+            "vertex_floor_loss": vertex_floor_loss.item(),
+            "kl_loss":           0.0,
+            "clip_frac":         clip_frac,
+            "mean_advantage":    advantages.mean().item(),
+            "std_advantage":     adv_std,
+            "mean_value":        old_v.mean().item(),
+            "mean_return":       returns.mean().item(),
+        }
+
+    return last_info
 
 
 # ── Evaluation ────────────────────────────────────────────────────────────────
 
 def _eval_suite(policy: CatanPolicy, opponents_fn, n_games: int, seed_base: int) -> dict:
-    """Run n_games eval games and return win_rate, avg_vp, top2_rate."""
-    wins = total_vp = top2s = 0
+    """Run n_games eval games and return win_rate, avg_vp, top2_rate,
+    plus enhanced diagnostics: VP std/min/median/max and avg game length."""
+    wins = top2s = total_turns = 0
+    all_vps: List[float] = []
     for i in range(n_games):
         seed = seed_base + i
-        _, _, game = run_one_game(policy, seed, opponents_fn(seed), training=False)
+        _, _, game, n_turns = run_one_game(policy, seed, opponents_fn(seed), training=False)
         rl_vp   = game.players[0].victory_points(game.board)
         opp_vps = [game.players[p].victory_points(game.board) for p in range(1, 4)]
         won     = game.winner is not None and game.winner.pid == 0
         top2    = sum(1 for v in opp_vps if v > rl_vp) <= 1
-        wins     += won
-        total_vp += rl_vp
-        top2s    += top2
+        wins        += won
+        top2s       += top2
+        total_turns += n_turns
+        all_vps.append(float(rl_vp))
+
+    avg_vp = sum(all_vps) / n_games
+    vp_std = math.sqrt(sum((v - avg_vp) ** 2 for v in all_vps) / n_games)
+    all_vps_sorted = sorted(all_vps)
     return {
-        "win_rate":  wins    / n_games,
-        "avg_vp":    total_vp / n_games,
-        "top2_rate": top2s   / n_games,
+        "win_rate":  wins  / n_games,
+        "avg_vp":    avg_vp,
+        "top2_rate": top2s / n_games,
+        "vp_std":    vp_std,
+        "vp_min":    all_vps_sorted[0],
+        "vp_median": all_vps_sorted[n_games // 2],
+        "vp_max":    all_vps_sorted[-1],
+        "avg_turns": total_turns / n_games,
     }
 
 
@@ -217,7 +645,7 @@ def evaluate_vs_heuristic(policy: CatanPolicy, n_games: int = 500, seed_offset: 
     )
 
 
-def evaluate_vs_random(policy: CatanPolicy, n_games: int = 50, seed_offset: int = 0) -> dict:
+def evaluate_vs_random(policy: CatanPolicy, n_games: int = 200, seed_offset: int = 0) -> dict:
     """Diagnostic benchmark: 3 RandomAgents. NOT used for curriculum progression."""
     dummy_rng = random.Random(0)
     return _eval_suite(
@@ -451,6 +879,18 @@ def plot_training_curve(log_path: str) -> None:
     print(f"Training curve → {path}")
 
 
+# ── Entropy coefficient schedule ─────────────────────────────────────────────
+
+def entropy_schedule(ep: int, warmup: int = 10_000) -> float:
+    """Linearly decay entropy_coef from 0.05 → 0.005 over `warmup` episodes.
+
+    Faster decay than before: by 10k episodes the agent should begin exploiting
+    learned structure rather than exploring uniformly.
+    """
+    t = min(1.0, ep / max(warmup, 1))
+    return 0.05 + t * (0.005 - 0.05)   # 0.05 → 0.005
+
+
 # ── Training loop ─────────────────────────────────────────────────────────────
 
 def train(
@@ -459,27 +899,74 @@ def train(
     llm_eval_every: int = 0,
     llm_model: Optional[str] = None,
     lr: float = 3e-4,
-    gamma: float = 0.99,
+    gamma: float = 0.995,
     checkpoint_dir: str = "checkpoints",
+    resume: Optional[str] = None,           # path to a .pt file to resume from
+    entropy_start_ep: int = 0,             # offset for entropy schedule (use ~10000 when resuming)
     seed: int = 42,
     no_shaping: bool = False,
     # Opponent mode — at most one of these should be set:
     n_heuristic_override: Optional[int] = None,   # fixed N heuristic per game
     mixed: bool = False,                           # 50/50 random assignment
     # Continuous curriculum (default when neither override is set):
-    ramp_steps: int = 50_000,
+    ramp_steps: int = 80_000,
     cap_schedule: Optional[List[Tuple[int, int]]] = None,  # None → CurriculumConfig default
+    # ε-Greedy heuristic teacher
+    eps_ramp_steps: int = EPS_RAMP_STEPS,
+    # KL regularisation: path to a frozen BC reference policy (.pt file)
+    bc_reference: Optional[str] = None,
+    # Architecture: use GNN policy instead of flat MLP
+    use_gnn: bool = False,
+    # PPO hyperparameters
+    ppo_epochs: int   = PPO_EPOCHS,
+    clip_eps:   float = CLIP_EPS,
+    # Self-play
+    self_play:        bool           = False,
+    snapshot_anchor:  Optional[str]  = None,  # path to a fixed .pt to always keep in pool
 ) -> None:
     os.makedirs(checkpoint_dir, exist_ok=True)
     log_path = "win_rate_log.csv"
     rng = random.Random(seed)
     mixed_rng = random.Random(seed + 1)
 
-    policy = CatanPolicy(input_dim=FEATURE_DIM, hidden=128)
-    optimizer = torch.optim.Adam(policy.parameters(), lr=lr)
+    if resume:
+        policy = (GNNCatanPolicy.load(resume, hidden=128) if use_gnn
+                  else CatanPolicy.load(resume, input_dim=FEATURE_DIM, hidden=128))
+        policy.train()
+        arch = "GNN" if use_gnn else "MLP"
+        print(f"Resumed {arch} policy from: {resume}")
+    else:
+        policy = GNNCatanPolicy(hidden=128) if use_gnn else CatanPolicy(input_dim=FEATURE_DIM, hidden=128)
+        arch   = "GNN" if use_gnn else "MLP"
+        print(f"Initialised fresh {arch} policy")
+    critic_params = list(policy.critic_head.parameters())
+    actor_params  = [p for n, p in policy.named_parameters() if "critic_head" not in n]
+    optimizer = torch.optim.Adam([
+        {"params": actor_params,  "lr": lr},
+        {"params": critic_params, "lr": lr * 4},   # critic learns 4x faster than actor
+    ])
 
-    best_win_rate = 0.0
+    # Load frozen BC reference policy for KL regularisation (optional)
+    bc_ref = None
+    if bc_reference:
+        bc_ref = (GNNCatanPolicy.load(bc_reference, hidden=128) if use_gnn
+                  else CatanPolicy.load(bc_reference, input_dim=FEATURE_DIM, hidden=128))
+        bc_ref.eval()
+        for p in bc_ref.parameters():
+            p.requires_grad_(False)
+        print(f"BC reference loaded (frozen): {bc_reference}  KL_LAMBDA={KL_LAMBDA}")
+
+    best_win_rate   = 0.0
+    best_vs_random  = 0.0            # tracks best vs_random for best_random.pt
+    last_eval_vs_random = 0.0        # most recent vs_random eval; fed to curriculum gate
+
+    # When resuming, append to the existing log rather than overwriting it.
     csv_rows: List[dict] = []
+    if resume and os.path.exists(log_path):
+        with open(log_path, newline="") as f:
+            csv_rows = list(csv.DictReader(f))
+        print(f"Appending to existing log: {log_path} ({len(csv_rows)} existing rows)")
+    aggregator = MetricsAggregator()
 
     # ── Mode setup ────────────────────────────────────────────────────────────
     # Default: continuous curriculum. Override with --heuristic or --mixed.
@@ -500,44 +987,120 @@ def train(
         mode_desc = f"{nh}H+{3-nh}R"
 
     print(f"Training {num_episodes} episodes | mode: {mode_desc} | eval every {eval_every} | lr={lr}")
+    print(f"Batch size: {BATCH_EPISODES} episodes/update | entropy warmup: 20k episodes")
     print(f"Checkpoint dir: {checkpoint_dir}/  |  Log: {log_path}")
     print()
 
-    CSV_FIELDS = [
-        "episode", "alpha", "rolling_avg_heuristic",
-        "vs_heuristic_winrate", "vs_heuristic_avg_vp", "vs_heuristic_top2_rate",
-        "vs_random_winrate", "vs_random_avg_vp",
-        "vs_llm_winrate",
-    ]
+    # ── PPO batch accumulators ────────────────────────────────────────────────
+    batch_lp:   List = []   # old log probs (frozen after collection)
+    batch_vs:   List = []   # old value estimates (frozen)
+    batch_rw:   List = []   # rewards
+    batch_ent:  List = []   # joint entropies (for entropy bonus)
+    batch_hents: dict = {"vertex": [], "type": []}
+    batch_vertex_avg_masks: List = []
+    # PPO per-step data (accumulated across episodes, merged into one dict)
+    batch_ppo: dict = {"states": [], "type_idxs": [], "param_idxs": [],
+                       "param_keys": [], "type_masks": [], "param_masks": [],
+                       "gnn_tile_feats": [], "gnn_vertex_feats": []}
+    update_info: dict = {}
+
+    # ── Self-play snapshot pool ───────────────────────────────────────────────
+    import copy
+    snapshot_pool: list = []   # frozen in-memory policy snapshots (rolling)
+    # Load the anchor snapshot once and keep it permanently in the pool.
+    # It occupies one slot but is never evicted, so the rolling pool effectively
+    # has SNAPSHOT_POOL_MAX - 1 rotating slots alongside it.
+    _anchor_snap = None
+    if snapshot_anchor:
+        _anchor_snap = (GNNCatanPolicy.load(snapshot_anchor, hidden=128) if use_gnn
+                        else CatanPolicy.load(snapshot_anchor, input_dim=FEATURE_DIM, hidden=128))
+        _anchor_snap.eval()
+        for p_param in _anchor_snap.parameters():
+            p_param.requires_grad_(False)
+        snapshot_pool.append(_anchor_snap)
+        print(f"  Anchor snapshot loaded: {snapshot_anchor}  (permanent in self-play pool)")
 
     t0 = time.time()
     for ep in range(1, num_episodes + 1):
         ep_seed = rng.randint(0, 99_999)
 
+        # Save a frozen snapshot every SNAPSHOT_EVERY episodes
+        if self_play and ep % SNAPSHOT_EVERY == 0:
+            snap = copy.deepcopy(policy)
+            snap.eval()
+            for p_param in snap.parameters():
+                p_param.requires_grad_(False)
+            snapshot_pool.append(snap)
+            # Evict oldest non-anchor snapshot when pool is full
+            while len(snapshot_pool) > SNAPSHOT_POOL_MAX:
+                # pop(1) skips index 0 (anchor) if present; pop(0) otherwise
+                evict_idx = 1 if (_anchor_snap is not None and
+                                   len(snapshot_pool) > 1) else 0
+                snapshot_pool.pop(evict_idx)
+            print(f"\n  [self-play] snapshot saved  pool={len(snapshot_pool)}")
+
         if use_curriculum:
-            opponents = scheduler.make_opponents(step=ep, game_seed=ep_seed)
+            snap_policy = rng.choice(snapshot_pool) if (self_play and snapshot_pool) else None
+            rl_alpha    = SELF_PLAY_ALPHA if (self_play and snapshot_pool) else 0.0
+            opponents = scheduler.make_opponents(
+                step=ep, game_seed=ep_seed,
+                recent_winrate=last_eval_vs_random,
+                rl_policy=snap_policy,
+                rl_alpha=rl_alpha,
+            )
         elif mixed:
             opponents = make_opponents(ep_seed, n_heuristic=0, mixed=True, mixed_rng=mixed_rng)
         else:
             opponents = make_opponents(ep_seed, n_heuristic=n_heuristic_override)
 
-        won, rl_agent, _ = run_one_game(policy, seed=ep_seed, opponents=opponents, training=True, gamma=gamma)
+        eps = epsilon_schedule(ep, ramp_steps=eps_ramp_steps)
+        won, rl_agent, _, _ = run_one_game(policy, seed=ep_seed, opponents=opponents, training=True, gamma=gamma, epsilon=eps)
 
-        lp, vs, rw = rl_agent.finish_episode(won)
+        lp, vs, rw, ent, head_ents, ppo_data, ep_metrics = rl_agent.finish_episode(won)
         if no_shaping:
             rw = [0.0] * (len(rw) - 1) + rw[-1:]
 
-        loss = reinforce_update(optimizer, lp, vs, rw, gamma)
+        # Accumulate into the PPO batch
+        batch_lp.extend(lp)
+        batch_vs.extend(vs)
+        batch_rw.extend(rw)
+        batch_ent.extend(ent)
+        batch_hents["vertex"].extend(head_ents.get("vertex", []))
+        batch_hents["type"].extend(head_ents.get("type", []))
+        batch_vertex_avg_masks.append(ep_metrics.get("vertex_avg_mask", 2.0))
+        for k in batch_ppo:
+            batch_ppo[k].extend(ppo_data.get(k, []))
+        aggregator.record_episode(ep_metrics)
 
-        # Progress line
+        # PPO update every BATCH_EPISODES episodes
+        if ep % BATCH_EPISODES == 0:
+            update_info = ppo_update(
+                policy, optimizer,
+                ppo_data      = batch_ppo,
+                old_log_probs = batch_lp,
+                old_values    = batch_vs,
+                rewards       = batch_rw,
+                gamma         = gamma,
+                clip_eps      = clip_eps,
+                ppo_epochs    = ppo_epochs,
+                entropy_coef  = entropy_schedule(ep + entropy_start_ep),
+            )
+            aggregator.record_update(update_info)
+            batch_lp, batch_vs, batch_rw, batch_ent = [], [], [], []
+            batch_hents = {"vertex": [], "type": []}
+            batch_ppo   = {k: [] for k in batch_ppo}
+            batch_vertex_avg_masks = []
+
+        # Progress line (show last update_info if available)
         elapsed = time.time() - t0
         rate    = ep / elapsed
         eta     = (num_episodes - ep) / rate if rate > 0 else 0
         curr_tag = f"  {scheduler.label(ep)}" if use_curriculum else ""
+        loss_str = f"loss={update_info.get('loss', 0):+.3f}" if update_info else "accumulating..."
         print(
             f"\r  ep {ep:5d}/{num_episodes}  {'WIN' if won else 'loss'}  "
             f"[{opponent_label(opponents)}]{curr_tag}  "
-            f"loss={loss:+.3f}  {rate:.1f} g/s  ETA {eta/60:.0f}m",
+            f"{loss_str}  {rate:.1f} g/s  ETA {eta/60:.0f}m",
             end="", flush=True,
         )
 
@@ -546,8 +1109,9 @@ def train(
 
             # Primary benchmark: vs heuristic (drives best-checkpoint selection)
             h_metrics = evaluate_vs_heuristic(policy, n_games=500, seed_offset=ep)
-            # Diagnostic: vs random (monitor baseline competence, NOT used for curriculum)
-            r_metrics = evaluate_vs_random(policy, n_games=50, seed_offset=ep)
+            # Diagnostic: vs random (monitor baseline competence; fed to curriculum gate)
+            r_metrics = evaluate_vs_random(policy, n_games=800, seed_offset=ep)
+            last_eval_vs_random = r_metrics["win_rate"]
 
             curr_metrics = scheduler.get_metrics(ep) if use_curriculum else {"alpha": 1.0, "rolling_avg_heuristic": 0.0}
             alpha = curr_metrics["alpha"]
@@ -556,7 +1120,8 @@ def train(
             print(
                 f"  [ep={ep}]  α={alpha:.3f}  H̄={avg_h:.2f}"
                 f"  vs_heuristic={h_metrics['win_rate']:.2%}(vp={h_metrics['avg_vp']:.1f} top2={h_metrics['top2_rate']:.2%})"
-                f"  vs_random={r_metrics['win_rate']:.2%}(vp={r_metrics['avg_vp']:.1f})",
+                f"  vs_random={r_metrics['win_rate']:.2%}(vp={r_metrics['avg_vp']:.1f})"
+                f"  entropy_coef={entropy_schedule(ep + entropy_start_ep):.4f}",
                 flush=True,
             )
 
@@ -564,34 +1129,87 @@ def train(
                 dist = curr_metrics.get("h_distribution", {})
                 print(f"  H-dist: {dist}", flush=True)
 
+            # Policy diagnostics from the aggregated training window
+            diag = aggregator.build_report()
+            MetricsAggregator.print_report(diag)
+            aggregator.reset()
+
             wr_llm = float("nan")
             if llm_model and llm_eval_every > 0 and ep % llm_eval_every == 0:
                 print(f"  [ep={ep}] running LLM eval ({llm_model})…", flush=True)
                 wr_llm = evaluate_vs_llm(policy, llm_model, n_games=20)
                 print(f"  [ep={ep}] vs_llm={wr_llm:.2%}", flush=True)
 
+            def _f(v, fmt=".4f"): return format(v, fmt) if isinstance(v, float) else ""
+
             csv_rows.append({
-                "episode":                   ep,
-                "alpha":                     f"{alpha:.4f}",
-                "rolling_avg_heuristic":     f"{avg_h:.3f}",
-                "vs_heuristic_winrate":      f"{h_metrics['win_rate']:.4f}",
-                "vs_heuristic_avg_vp":       f"{h_metrics['avg_vp']:.3f}",
-                "vs_heuristic_top2_rate":    f"{h_metrics['top2_rate']:.4f}",
-                "vs_random_winrate":         f"{r_metrics['win_rate']:.4f}",
-                "vs_random_avg_vp":          f"{r_metrics['avg_vp']:.3f}",
-                "vs_llm_winrate":            f"{wr_llm:.4f}" if not (wr_llm != wr_llm) else "",
+                "episode":                ep,
+                "alpha":                  f"{alpha:.4f}",
+                "rolling_avg_heuristic":  f"{avg_h:.3f}",
+                # Primary eval
+                "vs_heuristic_winrate":   _f(h_metrics["win_rate"]),
+                "vs_heuristic_avg_vp":    _f(h_metrics["avg_vp"], ".3f"),
+                "vs_heuristic_top2_rate": _f(h_metrics["top2_rate"]),
+                "vs_heuristic_vp_std":    _f(h_metrics.get("vp_std", 0.0), ".3f"),
+                "vs_heuristic_vp_min":    _f(h_metrics.get("vp_min", 0.0), ".1f"),
+                "vs_heuristic_vp_median": _f(h_metrics.get("vp_median", 0.0), ".1f"),
+                "vs_heuristic_vp_max":    _f(h_metrics.get("vp_max", 0.0), ".1f"),
+                "vs_heuristic_avg_turns": _f(h_metrics.get("avg_turns", 0.0), ".1f"),
+                # Random diagnostic
+                "vs_random_winrate":      _f(r_metrics["win_rate"]),
+                "vs_random_avg_vp":       _f(r_metrics["avg_vp"], ".3f"),
+                # LLM eval
+                "vs_llm_winrate":         _f(wr_llm) if not (wr_llm != wr_llm) else "",
+                # Policy diagnostics — legacy normalised entropy
+                "ent_type":               _f(diag.get("ent_type", 0.0), ".3f"),
+                "ent_vertex":             _f(diag.get("ent_vertex", 0.0), ".3f"),
+                "ent_edge":               _f(diag.get("ent_edge", 0.0), ".3f"),
+                "vertex_ent_norm":        _f(diag.get("vertex_ent_norm", 0.0), ".3f"),
+                "edge_ent_norm":          _f(diag.get("edge_ent_norm", 0.0), ".3f"),
+                # Correctly normalised entropy (H / log(avg_legal))
+                "type_ent_norm2":         _f(diag.get("type_ent_norm2", 0.0), ".3f"),
+                "vertex_ent_norm2":       _f(diag.get("vertex_ent_norm2", 0.0), ".3f"),
+                "edge_ent_norm2":         _f(diag.get("edge_ent_norm2", 0.0), ".3f"),
+                "type_avg_mask":          _f(diag.get("type_avg_mask", 0.0), ".2f"),
+                "vertex_avg_mask":        _f(diag.get("vertex_avg_mask", 0.0), ".2f"),
+                "edge_avg_mask":          _f(diag.get("edge_avg_mask", 0.0), ".2f"),
+                # Head utilisation
+                "head_util_vertex":       _f(diag.get("head_util_vertex", 0.0), ".3f"),
+                "head_util_edge":         _f(diag.get("head_util_edge", 0.0), ".3f"),
+                "head_util_want":         _f(diag.get("head_util_want", 0.0), ".3f"),
+                # Other diagnostics
+                "vertex_collapse":        _f(diag.get("vertex_collapse", 0.0), ".2f"),
+                "unique_vertex_ratio":    _f(diag.get("unique_vertex_ratio", 0.0), ".3f"),
+                "unique_edge_ratio":      _f(diag.get("unique_edge_ratio", 0.0), ".3f"),
+                "action_diversity":       _f(diag.get("action_diversity", 0.0), ".1f"),
+                # Training signal
+                "train_mean_advantage":   _f(diag.get("train_mean_advantage", 0.0), ".4f"),
+                "train_actor_loss":       _f(diag.get("train_actor_loss", 0.0), ".4f"),
+                "train_critic_loss":      _f(diag.get("train_critic_loss", 0.0), ".4f"),
+                "train_entropy_bonus":    _f(diag.get("train_entropy_bonus", 0.0), ".4f"),
+                "train_type_floor_loss":  _f(diag.get("train_type_floor_loss", 0.0), ".5f"),
+                "train_vertex_floor_loss":_f(diag.get("train_vertex_floor_loss", 0.0), ".5f"),
+                "train_kl_loss":          _f(diag.get("train_kl_loss", 0.0), ".5f"),
+                "entropy_coef":           _f(entropy_schedule(ep + entropy_start_ep), ".5f"),
+                "epsilon":                _f(epsilon_schedule(ep, ramp_steps=eps_ramp_steps), ".4f"),
             })
+            CSV_FIELDS_FULL = list(csv_rows[0].keys())
             with open(log_path, "w", newline="") as f:
-                w = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+                w = csv.DictWriter(f, fieldnames=CSV_FIELDS_FULL)
                 w.writeheader()
                 w.writerows(csv_rows)
 
-            # Save checkpoint; update best using primary benchmark only
+            # Save checkpoint; update best using primary benchmark (vs heuristic)
             policy.save(os.path.join(checkpoint_dir, f"rl_episode_{ep}.pt"))
             if h_metrics["win_rate"] > best_win_rate:
                 best_win_rate = h_metrics["win_rate"]
                 policy.save(os.path.join(checkpoint_dir, "rl_best.pt"))
-                print(f"  *** New best: {best_win_rate:.2%} vs heuristic → rl_best.pt ***")
+                print(f"  *** New best vs heuristic: {best_win_rate:.2%} → rl_best.pt ***")
+            # Also track best vs_random — visible indicator of regression
+            if r_metrics["win_rate"] > best_vs_random:
+                best_vs_random = r_metrics["win_rate"]
+                policy.save(os.path.join(checkpoint_dir, "rl_best_random.pt"))
+                print(f"  *** New best vs random:    {best_vs_random:.2%} → rl_best_random.pt ***")
 
     print(f"\nDone. Best win rate vs heuristic: {best_win_rate:.2%}")
     policy.save(os.path.join(checkpoint_dir, "rl_final.pt"))
@@ -611,8 +1229,10 @@ def main() -> None:
     p.add_argument("--vs-llm", metavar="MODEL", default=None,
                    help="Ollama model to evaluate against (e.g. llama3.1:8b)")
     p.add_argument("--lr", type=float, default=3e-4)
-    p.add_argument("--gamma", type=float, default=0.99)
+    p.add_argument("--gamma", type=float, default=0.995)
     p.add_argument("--checkpoint-dir", default="checkpoints")
+    p.add_argument("--resume", metavar="PATH", default=None,
+                   help="Resume training from a .pt checkpoint (e.g. checkpoints/rl_best_random.pt).")
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--no-shaping", action="store_true",
                    help="Disable VP-shaping rewards (sparse reward only)")
@@ -623,11 +1243,30 @@ def main() -> None:
     opp.add_argument("--mixed", action="store_true",
                      help="Override curriculum: assign each seat 50/50 heuristic/random.")
     # Curriculum tuning
-    p.add_argument("--ramp-steps", type=int, default=50_000,
-                   help="Episodes to ramp alpha from 0→1 (default 50,000).")
+    p.add_argument("--ramp-steps", type=int, default=80_000,
+                   help="Episodes to ramp alpha from 0→1 (default 80,000).")
     p.add_argument("--cap-thresholds", type=int, nargs=3, metavar=("A", "B", "C"),
                    default=None,
                    help="Step thresholds for heuristic caps 1,2,3 (default: 0 10000 30000).")
+    p.add_argument("--eps-ramp-steps", type=int, default=EPS_RAMP_STEPS,
+                   help="Episodes to decay heuristic epsilon from 1.0→0.0 (default 25,000).")
+    p.add_argument("--gnn", action="store_true",
+                   help="Use GNN policy (GNNCatanPolicy) instead of flat MLP.")
+    p.add_argument("--ppo-epochs", type=int, default=PPO_EPOCHS,
+                   help=f"PPO gradient steps per collected batch (default {PPO_EPOCHS}).")
+    p.add_argument("--clip-eps", type=float, default=CLIP_EPS,
+                   help=f"PPO probability ratio clip bound (default {CLIP_EPS}).")
+    p.add_argument("--bc-reference", metavar="PATH", default=None,
+                   help="Frozen BC policy (.pt) to anchor RL via KL regularisation.")
+    p.add_argument("--entropy-start-ep", type=int, default=0,
+                   help="Offset entropy schedule so resumed policies don't restart at 0.05. "
+                        "Set to ~10000 when resuming a trained checkpoint.")
+    p.add_argument("--self-play", action="store_true",
+                   help="Enable frozen-snapshot self-play opponents (saves snapshot every "
+                        f"{SNAPSHOT_EVERY:,} episodes, pool size {SNAPSHOT_POOL_MAX}).")
+    p.add_argument("--snapshot-anchor", metavar="PATH", default=None,
+                   help="Path to a .pt checkpoint to keep permanently in the self-play "
+                        "pool (never evicted). Use the best historical checkpoint.")
     args = p.parse_args()
 
     if args.heuristic is not None and not 0 <= args.heuristic <= 3:
@@ -646,12 +1285,21 @@ def main() -> None:
         lr=args.lr,
         gamma=args.gamma,
         checkpoint_dir=args.checkpoint_dir,
+        resume=args.resume,
         seed=args.seed,
         no_shaping=args.no_shaping,
         n_heuristic_override=args.heuristic,
         mixed=args.mixed,
         ramp_steps=args.ramp_steps,
         cap_schedule=cap_schedule,
+        eps_ramp_steps=args.eps_ramp_steps,
+        bc_reference=args.bc_reference,
+        use_gnn=args.gnn,
+        entropy_start_ep=args.entropy_start_ep,
+        self_play=args.self_play,
+        snapshot_anchor=args.snapshot_anchor,
+        ppo_epochs=args.ppo_epochs,
+        clip_eps=args.clip_eps,
     )
 
 

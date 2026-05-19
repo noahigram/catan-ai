@@ -105,3 +105,88 @@ Action head 2:
     target vertex/edge/tile
 
 with action-masking for legal targets. Then eventually upgrade representation by using a graph for the board space. 
+
+
+
+Now, the policy chooses:
+1. an action type,
+2. then parameters conditioned on that type.
+
+So the policy is hierarchical, and the action space is compressed greatly.
+
+---
+
+## Findings from the Parameterized Action Architecture
+
+### What Changed and Why It Mattered
+
+The transition from a heuristic-hybrid approach to a fully parameterized architecture was the most significant technical change in the project. In the previous setup, the RL policy selected *what* to do but a rule-based heuristic selected *where* — for example, the policy might decide to build a settlement, but the heuristic always chose the highest-production vertex. This meant the policy could never learn to reason about board position at all.
+
+The new architecture uses a two-phase hierarchical decision process:
+
+1. **Type head** — selects the action type (build, trade, end turn, etc.) from the 11-element action space
+2. **Parameter heads** — conditioned on the chosen type, selects the target: which vertex for a settlement, which edge for a road, which resource to trade for, or which tile to move the robber to
+
+Each parameter head operates over its own masked space (54 vertices, 72 edges, 19 tiles, 5 resource types, 4 victims), and masking enforces legality so the policy can never select an illegal target. Gradients flow only through the active head for each step, isolating spatial learning by action type.
+
+### Graph Neural Network Board Representation
+
+A key bottleneck in the early parameterized design was that the policy's backbone received a flat 39-dimensional global state vector with no spatial information about the board. With randomized board layouts every game, a vertex at index 12 means something completely different from one game to the next — the network had no way to learn that "build on high-pip tiles" generalizes across layouts.
+
+Switching to a Graph Neural Network (GNN) solved this directly. The board is modeled as a bipartite graph of 19 tile nodes and 54 vertex nodes, with edges representing adjacency. Two rounds of message passing let the network aggregate spatial context at each vertex:
+
+- **Round 1 (tile → vertex):** each vertex embedding collects pip counts and resource types from adjacent tiles — the same computation a human player would do when evaluating a settlement spot
+- **Round 2 (vertex → vertex):** embeddings propagate along the road network, allowing the policy to reason about expansion potential two hops out
+
+To validate the architecture before committing to full RL training, behavioral cloning accuracy was compared between the GNN and the flat MLP on heuristic-agent demonstrations:
+
+| Head | GNN | MLP | Delta |
+|---|---|---|---|
+| Type | 51.65% | 50.75% | +0.90% |
+| Vertex placement | **67.50%** | 6.50% | **+61.00%** |
+| Edge placement | 11.46% | 1.55% | +9.91% |
+
+The vertex accuracy result was decisive: the flat MLP performed near-random on spatial decisions (6.5%) while the GNN correctly identified the heuristic's settlement choice 67.5% of the time. This confirmed that the board topology representation was working and justified proceeding to full RL integration.
+
+### Training Pipeline: Achieving High Win Rate vs Random
+
+The path from a freshly initialized policy to consistently winning 90%+ against random opponents required several components working together.
+
+**Behavioral cloning warm-start.** Before any RL, the policy was pre-trained on 10,000 heuristic-agent games using supervised cross-entropy loss. This gave the policy a strong spatial prior — it knew roughly where to build and which trades to make before seeing a single RL reward signal. At episode 1,000 of RL fine-tuning, the BC-initialized policy already won ~50% vs random, compared to essentially 0% for a randomly initialized network.
+
+**PPO for stable fine-tuning.** REINFORCE (the original training algorithm) was unable to preserve the BC prior: within 2,000–4,000 RL episodes, the type head would collapse, undoing months of pretraining in a matter of hours. Switching to Proximal Policy Optimization (PPO) with a probability-ratio clip of ε = 0.2 prevented large single-step policy updates. The clip ensured the policy could never deviate more than 20% (in probability ratio) from its previous distribution in a single gradient step, stopping the catastrophic forgetting pattern that had occurred repeatedly.
+
+**Curriculum with a one-way performance gate.** Training began against pure random opponents and only introduced heuristic opponents once the policy cleared a 70% win-rate threshold vs random — and crucially, this gate was one-way (never reverted). Earlier designs allowed the gate to reopen when win rate dipped during heuristic training, stranding the policy in random-only training for tens of thousands of episodes.
+
+**Dense reward shaping.** On top of the sparse terminal reward (+1.0 win / −0.1 loss), the following per-turn shaping signals were added to improve credit assignment over long trajectories:
+- ΔVP × 1.0 — victory points gained
+- Δproduction × 0.25 — improvement in expected resource output
+- Settlement/city/road placement bonuses — immediate signal for building actions
+- Settlement quality bonus — rewards placement on high-pip, diverse-resource vertices
+- Opponent blocking reward × 0.08 — rewards moving the robber to block the leader's tiles
+
+**n-step returns (n=20).** Full Monte Carlo returns over 500+ action steps have very high variance because a single dice roll 400 turns later influences every earlier advantage estimate. Bootstrapping at a 20-step horizon dramatically reduced this noise and accelerated critic convergence.
+
+**Results.** After approximately 100,000 episodes of training, the GNN + PPO agent consistently achieves 90–98% win rate against three random opponents, with an average VP score of 9.5–10.0 per game — effectively matching the heuristic agent's performance against random opponents. Against the heuristic agent itself, the policy reached a peak win rate of ~19.6% and finished in the top two positions in nearly 46% of games.
+
+---
+
+## Self-Play: The Path to Stronger Strategic Play
+
+### Why Random Opponents Are No Longer Enough
+
+The policy has effectively saturated what it can learn from random opponents. At 90–98% win rate, random agents provide no new strategic challenge. Every training episode against them is wasted compute time that could instead push toward harder play. The remaining gap — the difference between 20% and the heuristic agent's near-perfect performance — requires learning to anticipate opponent strategy, block resources more aggressively, and execute end-game plans.
+
+### How Self-Play Works
+
+Every 5,000 training episodes, a frozen snapshot (deep copy) of the current policy is saved to an in-memory pool (up to 5 snapshots). During training, when the curriculum scheduler would normally assign a random opponent to a seat, there is now a 30% chance that seat is filled instead by a randomly selected snapshot from the pool.
+
+This creates a naturally adaptive opponent: in early training, snapshots are weak (near BC quality), providing modest challenge. As the policy improves, newer snapshots in the pool represent progressively stronger play, maintaining the difficulty gradient without manual tuning. Unlike the heuristic agent — which plays at a fixed strength the policy may already exceed in some areas — self-play opponents evolve alongside the agent.
+
+The mechanism is lightweight: snapshot policies run in inference-only mode (`training=False`) with no gradient computation, adding negligible overhead to the training loop.
+
+### Why This Enables Further Learning
+
+Self-play occupies the difficulty gap between random opponents (too easy) and the heuristic agent (too hard at full strength). By fighting a version of itself, the agent develops strategies specifically tuned to exploit weaknesses it knows exist — because it has those same weaknesses. Counter-play, blocking moves, and resource denial all become learnable because the opponent responds to them. The heuristic agent, by contrast, follows fixed rules that the policy can begin to pattern-match against without developing genuine strategic flexibility.
+
+Combined with the existing curriculum (heuristic opponents still present at increasing rates as training progresses), self-play provides a second source of adaptive pressure. The expected outcome is continued improvement in the vs-heuristic win rate beyond the 20% plateau, with the agent developing more robust positional play that transfers across different opponents.
