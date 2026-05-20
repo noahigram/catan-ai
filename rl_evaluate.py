@@ -8,49 +8,27 @@ import os
 import sys
 from typing import List, Optional, Tuple
 
-from game import CatanGame, Phase
-from rl_policy import CatanPolicy, FEATURE_DIM
+from game import CatanGame, Phase, run_game as _run_game
+from policy import GNNCatanPolicy, FEATURE_DIM
 from rl_agent import RLAgent
+from run_manager import RunManager
 
 
 # ── Single-game runner (generic seats) ───────────────────────────────────────
 
 def run_game_with_agents(agents: list, seed: int, max_steps: int = 3000) -> int:
-    """Run a full game. Returns winning pid (or -1 if no winner)."""
+    """Run a full game. Returns winning pid (or highest-VP pid on turn limit)."""
     game = CatanGame(seed=seed)
-
-    while game.phase == Phase.ROLL_FOR_ORDER:
-        for pid in list(game._order_pending):
-            agents[pid].act(game)
-
-    while game.phase in (Phase.SETUP_SETTLEMENT, Phase.SETUP_ROAD):
-        if game.active_player:
-            agents[game.active_player.pid].act(game)
-
-    steps = 0
-    while game.phase != Phase.GAME_OVER and steps < max_steps:
-        steps += 1
-        phase = game.phase
-        if phase == Phase.ROLL:
-            agents[game.active_player.pid].act(game)
-        elif phase == Phase.DISCARD:
-            for dp in list(game._must_discard.keys()):
-                agents[dp].act(game)
-        elif phase in (Phase.MOVE_ROBBER, Phase.STEAL):
-            agents[game.active_player.pid].act(game)
-        elif phase == Phase.ACTION:
-            agents[game.active_player.pid].act(game)
-
-    if game.winner:
-        return game.winner.pid
-    # No winner (turn limit) — return whoever has most VP
+    winner = _run_game(game, agents, max_steps=max_steps)
+    if winner != -1:
+        return winner
     return max(range(4), key=lambda i: game.players[i].victory_points(game.board))
 
 
 # ── Match runners ──────────────────────────────────────────────────────────────
 
 def rl_vs_random(policy: CatanPolicy, n_games: int = 100, seed_start: int = 0) -> float:
-    from agents import RandomAgent
+    from random_agent import RandomAgent
     wins = 0
     for i in range(n_games):
         rl = RLAgent(pid=0, policy=policy, training=False)
@@ -64,7 +42,7 @@ def rl_vs_random(policy: CatanPolicy, n_games: int = 100, seed_start: int = 0) -
 
 
 def llm_vs_random(llm_model: str, n_games: int = 50, seed_start: int = 10_000) -> float:
-    from agents import RandomAgent
+    from random_agent import RandomAgent
     from llm_agent import OllamaAgent
     wins = 0
     for i in range(n_games):
@@ -155,25 +133,38 @@ def plot_training_curve(rows: List[dict], target: float = 0.5) -> None:
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Evaluate RL agent in tournament")
-    p.add_argument("--checkpoint", required=True, help="Path to .pt checkpoint")
+    p.add_argument("--checkpoint", required=True,
+                   help="Path to a .pt file or a run directory (loads best.pt).")
     p.add_argument("--vs-llm", metavar="MODEL", default=None,
                    help="Ollama model for RL-vs-LLM match")
     p.add_argument("--games", type=int, default=100,
                    help="Games per matchup")
-    p.add_argument("--log", default="win_rate_log.csv",
-                   help="Training log CSV (for curve plot)")
+    p.add_argument("--log", default=None,
+                   help="Training log CSV or run directory (for curve plot). "
+                        "Defaults to log.csv inside the checkpoint's run directory.")
     p.add_argument("--curve-only", action="store_true",
                    help="Only plot the training curve from --log; skip live eval")
     args = p.parse_args()
 
+    # Resolve checkpoint and log paths
+    checkpoint = RunManager.resolve_checkpoint(args.checkpoint)
+
+    # Auto-detect log from run directory when --log is not given
+    if args.log:
+        log = RunManager.resolve_log(args.log)
+    else:
+        from pathlib import Path
+        candidate = Path(args.checkpoint) / "log.csv"
+        log = str(candidate) if candidate.exists() else None
+
     if args.curve_only:
-        if not os.path.exists(args.log):
-            print(f"Log not found: {args.log}"); sys.exit(1)
-        plot_training_curve(load_log(args.log))
+        if not log or not os.path.exists(log):
+            print(f"Log not found. Pass --log <run_dir_or_csv>"); sys.exit(1)
+        plot_training_curve(load_log(log))
         return
 
-    policy = CatanPolicy.load(args.checkpoint, input_dim=FEATURE_DIM, hidden=128)
-    print(f"Loaded: {args.checkpoint}\n")
+    policy = GNNCatanPolicy.load(checkpoint, hidden=128)
+    print(f"Loaded: {checkpoint}\n")
 
     print(f"Running {args.games} games: RL vs Random…")
     wr_rand = rl_vs_random(policy, n_games=args.games)
@@ -199,8 +190,8 @@ def main() -> None:
             print(f"  ✗ RL does not yet beat LLM ({wr_llm:.2%})")
     print(f"{'═'*50}")
 
-    if os.path.exists(args.log):
-        plot_training_curve(load_log(args.log))
+    if log and os.path.exists(log):
+        plot_training_curve(load_log(log))
 
 
 if __name__ == "__main__":

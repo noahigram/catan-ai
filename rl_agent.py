@@ -13,17 +13,18 @@ from typing import Dict, List, Optional, Tuple
 import torch
 from torch.distributions import Categorical
 
-from board import Resource
+from board import Resource, _ROLL_PROB
 from game import CatanGame, Phase, DevCard
-from rl_policy import (
-    CatanPolicy, PolicyMasks,
+from policy import (
+    CatanPolicy, GNNCatanPolicy, PolicyMasks,
     ACTION_TYPES, N_ACTIONS, PARAM_TYPE, WANT_RESOURCES,
     TILE_POSITIONS, TILE_POS_INDEX,
     VERTEX_DIM, EDGE_DIM, TILE_DIM, VICTIM_DIM, WANT_DIM,
-    extract_features, build_masks,
+    extract_features, extract_graph_features, build_masks,
     _build_vertex_mask, _build_edge_mask, _build_tile_mask,
     _build_victim_mask, _build_want_mask,
     _opponent_block_value,
+    get_topology,
 )
 import math
 
@@ -49,8 +50,6 @@ def _heuristic_best_vertex(valid_spots: List[int], game: "CatanGame") -> int:
     """Score each legal vertex by pip count + resource diversity; return best index.
     Mirrors HeuristicAgent._score_vertex_setup — used as spatial teacher for ε-greedy.
     """
-    from rl_policy import _ROLL_PROB
-
     best_vid, best_score = valid_spots[0], -1.0
     for vid in valid_spots:
         v = game.board.vertices[vid]
@@ -72,8 +71,6 @@ def _heuristic_best_edge(valid_edges: List[int], game: "CatanGame") -> int:
     """Pick the edge whose endpoints have the best unoccupied vertex score.
     Mirrors HeuristicAgent._best_edge_toward — used as spatial teacher for ε-greedy.
     """
-    from rl_policy import _ROLL_PROB
-
     def _vscore(vid: int) -> float:
         v = game.board.vertices[vid]
         if v.building is not None:
@@ -108,9 +105,6 @@ def _settlement_quality_score(game: "CatanGame", vertex_id: int) -> float:
     Combined score ∈ [0, ~2].  Intentionally not normalised further so the
     weight keeps it small relative to the VP signal.
     """
-    from rl_policy import _ROLL_PROB
-    from board import Resource
-
     v = game.board.vertices[vertex_id]
     total_pips = 0
     resources: set = set()
@@ -364,7 +358,7 @@ class RLAgent:
     def initialize_reward_state(self, game: CatanGame) -> None:
         """Snapshot post-setup game state so the first ACTION-phase reward
         is delta from this baseline, not from the 0-initialised defaults."""
-        from rl_policy import _expected_production, _robber_impact
+        from policy import _expected_production, _robber_impact
         pid = self.pid
         self._last_vp               = float(game.players[pid].victory_points(game.board))
         self._last_prod             = sum(_expected_production(game, pid))
@@ -376,7 +370,6 @@ class RLAgent:
         self._last_has_longest_road = game.players[pid].has_longest_road
         self._last_opp_block        = _opponent_block_value(game, pid)
         self._pending_trade_bonus   = 0.0
-        self._pending_quality_bonus = 0.0
         self._pending_quality_bonus = 0.0
 
     def record_step_reward(self, game: CatanGame) -> None:
@@ -394,7 +387,7 @@ class RLAgent:
           Longest road won  +0.03
           Trade completed   +0.02 per trade (accumulated by _execute_action)
         """
-        from rl_policy import _expected_production, _robber_impact
+        from policy import _expected_production, _robber_impact
         pid = self.pid
 
         current_vp          = float(game.players[pid].victory_points(game.board))
@@ -512,13 +505,11 @@ class RLAgent:
     # ── Unified policy dispatch (MLP and GNN compatible) ─────────────────────
 
     def _is_gnn(self) -> bool:
-        from rl_gnn import GNNCatanPolicy
         return isinstance(self.policy, GNNCatanPolicy)
 
     def _do_forward_type(self, x: torch.Tensor, game: "CatanGame"):
         """Returns (type_logits, value, h, v_emb_or_None, tile_feats_or_None)."""
         if self._is_gnn():
-            from rl_gnn import extract_graph_features, get_topology
             topo = get_topology()
             tf, vf = extract_graph_features(game, self.pid)
             # Cache for PPO per-step storage (consumed in _policy_action_loop)
@@ -531,7 +522,6 @@ class RLAgent:
     def _do_forward_param(self, h, v_emb, tile_f, type_idx: int, game: "CatanGame"):
         """Returns param logits or None, dispatching to MLP or GNN."""
         if self._is_gnn():
-            from rl_gnn import get_topology
             return self.policy.forward_param(h, v_emb, tile_f, type_idx, get_topology())
         return self.policy.forward_param(h, type_idx)
 
@@ -540,7 +530,6 @@ class RLAgent:
                                   game: "CatanGame"):
         """forward_param_direct dispatching to MLP or GNN."""
         if self._is_gnn():
-            from rl_gnn import get_topology
             return self.policy.forward_param_direct(
                 h, v_emb, tile_f, conditioning_action, head_name, get_topology()
             )

@@ -5,19 +5,8 @@ import random
 from collections import deque
 from typing import Dict, List, Optional, Tuple
 
-from board import Resource
-from game import CatanGame, Phase, DevCard
-
-# Roll probability table (number of ways to roll that value out of 36)
-_ROLL_PROB: Dict[int, int] = {
-    2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 8: 5, 9: 4, 10: 3, 11: 2, 12: 1,
-}
-
-# Resource value weights for discard / trade scoring
-_CITY_COST    = {Resource.WHEAT: 2, Resource.ORE: 3}
-_SETTLE_COST  = {Resource.WOOD: 1, Resource.BRICK: 1, Resource.SHEEP: 1, Resource.WHEAT: 1}
-_ROAD_COST    = {Resource.WOOD: 1, Resource.BRICK: 1}
-_DEV_COST     = {Resource.SHEEP: 1, Resource.WHEAT: 1, Resource.ORE: 1}
+from board import Resource, _ROLL_PROB
+from game import CatanGame, Phase, DevCard, _CITY_COST, _SETTLEMENT_COST
 
 
 class HeuristicAgent:
@@ -345,7 +334,7 @@ class HeuristicAgent:
         if strategy == "consolidate" and game.players[self.pid].num_settlements > 0:
             target_cost = _CITY_COST
         elif valid.get("settlement_spots") or game.players[self.pid].num_roads < 15:
-            target_cost = _SETTLE_COST
+            target_cost = _SETTLEMENT_COST
         else:
             target_cost = _CITY_COST
 

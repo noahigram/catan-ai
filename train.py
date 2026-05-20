@@ -15,13 +15,13 @@ import torch
 import torch.nn.utils as nn_utils
 from torch.distributions import Categorical
 
-from agents import RandomAgent
+from random_agent import RandomAgent
 from heuristic_agent import HeuristicAgent
 from game import CatanGame, Phase
-from rl_policy import CatanPolicy, FEATURE_DIM, N_ACTIONS
-from rl_gnn import GNNCatanPolicy
+from policy import CatanPolicy, GNNCatanPolicy, FEATURE_DIM, N_ACTIONS, get_topology
 from rl_agent import RLAgent
 from curriculum import CurriculumConfig, CurriculumScheduler
+from run_manager import RunManager
 
 # ── Entropy floor hyperparameters (training only) ────────────────────────────
 # Vertex floor uses a NORMALISED threshold: H / log(avg_mask_size) < floor triggers.
@@ -471,7 +471,6 @@ def ppo_update(
     type_masks_t = torch.stack(type_masks_list)      # (N, 11) bool
 
     if is_gnn:
-        from rl_gnn import get_topology
         topo     = get_topology()
         x_batch  = torch.stack(states)
         tf_batch = torch.stack(gnn_tf)
@@ -654,43 +653,6 @@ def evaluate_vs_random(policy: CatanPolicy, n_games: int = 200, seed_offset: int
         n_games=n_games,
         seed_base=300_000 + seed_offset,
     )
-
-
-def evaluate_vs_llm(policy: CatanPolicy, llm_model: str, n_games: int = 20) -> float:
-    from llm_agent import OllamaAgent
-    wins = 0
-    for i in range(n_games):
-        seed = 200_000 + i
-        game = CatanGame(seed=seed)
-        rl = RLAgent(pid=0, policy=policy, training=False)
-        llm_agents = [OllamaAgent(pid=j, model=llm_model) for j in range(1, 4)]
-        agents = [rl, *llm_agents]
-
-        while game.phase == Phase.ROLL_FOR_ORDER:
-            for pid in list(game._order_pending):
-                agents[pid].act(game)
-        while game.phase in (Phase.SETUP_SETTLEMENT, Phase.SETUP_ROAD):
-            if game.active_player:
-                agents[game.active_player.pid].act(game)
-
-        steps = 0
-        while game.phase != Phase.GAME_OVER and steps < 3000:
-            steps += 1
-            phase = game.phase
-            if phase == Phase.ROLL:
-                agents[game.active_player.pid].act(game)
-            elif phase == Phase.DISCARD:
-                for dp in list(game._must_discard.keys()):
-                    agents[dp].act(game)
-            elif phase in (Phase.MOVE_ROBBER, Phase.STEAL):
-                agents[game.active_player.pid].act(game)
-            elif phase == Phase.ACTION:
-                agents[game.active_player.pid].act(game)
-
-        if game.winner and game.winner.pid == 0:
-            wins += 1
-        print(f"  LLM eval game {i+1}/{n_games}: {'WIN' if (game.winner and game.winner.pid==0) else 'loss'}", flush=True)
-    return wins / n_games
 
 
 # ── Training curve plot ───────────────────────────────────────────────────────
@@ -896,49 +858,34 @@ def entropy_schedule(ep: int, warmup: int = 10_000) -> float:
 def train(
     num_episodes: int = 2000,
     eval_every: int = 1000,
-    llm_eval_every: int = 0,
-    llm_model: Optional[str] = None,
-    lr: float = 3e-4,
-    gamma: float = 0.995,
-    checkpoint_dir: str = "checkpoints",
-    resume: Optional[str] = None,           # path to a .pt file to resume from
-    entropy_start_ep: int = 0,             # offset for entropy schedule (use ~10000 when resuming)
-    seed: int = 42,
-    no_shaping: bool = False,
-    # Opponent mode — at most one of these should be set:
-    n_heuristic_override: Optional[int] = None,   # fixed N heuristic per game
-    mixed: bool = False,                           # 50/50 random assignment
-    # Continuous curriculum (default when neither override is set):
+    resume: Optional[str] = None,
+    entropy_start_ep: int = 0,
+    # Continuous curriculum
     ramp_steps: int = 80_000,
-    cap_schedule: Optional[List[Tuple[int, int]]] = None,  # None → CurriculumConfig default
+    cap_schedule: Optional[List[Tuple[int, int]]] = None,
     # ε-Greedy heuristic teacher
     eps_ramp_steps: int = EPS_RAMP_STEPS,
-    # KL regularisation: path to a frozen BC reference policy (.pt file)
-    bc_reference: Optional[str] = None,
-    # Architecture: use GNN policy instead of flat MLP
-    use_gnn: bool = False,
     # PPO hyperparameters
     ppo_epochs: int   = PPO_EPOCHS,
     clip_eps:   float = CLIP_EPS,
     # Self-play
-    self_play:        bool           = False,
-    snapshot_anchor:  Optional[str]  = None,  # path to a fixed .pt to always keep in pool
+    self_play:       bool          = False,
+    snapshot_anchor: Optional[str] = None,
 ) -> None:
-    os.makedirs(checkpoint_dir, exist_ok=True)
-    log_path = "win_rate_log.csv"
-    rng = random.Random(seed)
-    mixed_rng = random.Random(seed + 1)
+    lr    = 3e-4
+    gamma = 0.995
+    seed  = 42
+    rng   = random.Random(seed)
 
     if resume:
-        policy = (GNNCatanPolicy.load(resume, hidden=128) if use_gnn
-                  else CatanPolicy.load(resume, input_dim=FEATURE_DIM, hidden=128))
+        resume_path = RunManager.resolve_checkpoint(resume)
+        policy = GNNCatanPolicy.load(resume_path, hidden=128)
         policy.train()
-        arch = "GNN" if use_gnn else "MLP"
-        print(f"Resumed {arch} policy from: {resume}")
+        print(f"Resumed GNN policy from: {resume_path}")
     else:
-        policy = GNNCatanPolicy(hidden=128) if use_gnn else CatanPolicy(input_dim=FEATURE_DIM, hidden=128)
-        arch   = "GNN" if use_gnn else "MLP"
-        print(f"Initialised fresh {arch} policy")
+        resume_path = None
+        policy = GNNCatanPolicy(hidden=128)
+        print("Initialised fresh GNN policy")
     critic_params = list(policy.critic_head.parameters())
     actor_params  = [p for n, p in policy.named_parameters() if "critic_head" not in n]
     optimizer = torch.optim.Adam([
@@ -946,49 +893,43 @@ def train(
         {"params": critic_params, "lr": lr * 4},   # critic learns 4x faster than actor
     ])
 
-    # Load frozen BC reference policy for KL regularisation (optional)
-    bc_ref = None
-    if bc_reference:
-        bc_ref = (GNNCatanPolicy.load(bc_reference, hidden=128) if use_gnn
-                  else CatanPolicy.load(bc_reference, input_dim=FEATURE_DIM, hidden=128))
-        bc_ref.eval()
-        for p in bc_ref.parameters():
-            p.requires_grad_(False)
-        print(f"BC reference loaded (frozen): {bc_reference}  KL_LAMBDA={KL_LAMBDA}")
+    # ── Run directory ─────────────────────────────────────────────────────────
+    run = RunManager({
+        "num_episodes":   num_episodes,
+        "eval_every":     eval_every,
+        "resumed_from":   str(resume_path) if resume_path else None,
+        "lr":             lr,
+        "gamma":          gamma,
+        "seed":           seed,
+        "ramp_steps":     ramp_steps,
+        "eps_ramp_steps": eps_ramp_steps,
+        "ppo_epochs":     ppo_epochs,
+        "clip_eps":       clip_eps,
+        "self_play":      self_play,
+        "snapshot_anchor": str(snapshot_anchor) if snapshot_anchor else None,
+        "batch_episodes": BATCH_EPISODES,
+        "gnn_hidden":     128,
+        "feature_dim":    FEATURE_DIM,
+    })
+    log_path = run.log_path
+    print(f"Run directory: {run.run_dir}")
 
-    best_win_rate   = 0.0
-    best_vs_random  = 0.0            # tracks best vs_random for best_random.pt
     last_eval_vs_random = 0.0        # most recent vs_random eval; fed to curriculum gate
-
-    # When resuming, append to the existing log rather than overwriting it.
     csv_rows: List[dict] = []
-    if resume and os.path.exists(log_path):
-        with open(log_path, newline="") as f:
-            csv_rows = list(csv.DictReader(f))
-        print(f"Appending to existing log: {log_path} ({len(csv_rows)} existing rows)")
     aggregator = MetricsAggregator()
 
     # ── Mode setup ────────────────────────────────────────────────────────────
-    # Default: continuous curriculum. Override with --heuristic or --mixed.
-    use_curriculum = not (n_heuristic_override is not None or mixed)
-    scheduler: Optional[CurriculumScheduler] = None
-
-    if use_curriculum:
-        cfg = CurriculumConfig(
-            ramp_steps=ramp_steps,
-            cap_schedule=cap_schedule or CurriculumConfig().cap_schedule,
-        )
-        scheduler = CurriculumScheduler(cfg, seed=seed)
-        mode_desc = f"curriculum (ramp={ramp_steps:,})"
-    elif mixed:
-        mode_desc = "mixed(50/50)"
-    else:
-        nh = n_heuristic_override
-        mode_desc = f"{nh}H+{3-nh}R"
+    cfg = CurriculumConfig(
+        ramp_steps=ramp_steps,
+        cap_schedule=cap_schedule or CurriculumConfig().cap_schedule,
+    )
+    scheduler = CurriculumScheduler(cfg, seed=seed)
+    mode_desc = f"curriculum (ramp={ramp_steps:,})"
 
     print(f"Training {num_episodes} episodes | mode: {mode_desc} | eval every {eval_every} | lr={lr}")
     print(f"Batch size: {BATCH_EPISODES} episodes/update | entropy warmup: 20k episodes")
-    print(f"Checkpoint dir: {checkpoint_dir}/  |  Log: {log_path}")
+    print(f"Checkpoints:   {run.checkpoints_dir}")
+    print(f"Log:           {log_path}")
     print()
 
     # ── PPO batch accumulators ────────────────────────────────────────────────
@@ -1012,8 +953,7 @@ def train(
     # has SNAPSHOT_POOL_MAX - 1 rotating slots alongside it.
     _anchor_snap = None
     if snapshot_anchor:
-        _anchor_snap = (GNNCatanPolicy.load(snapshot_anchor, hidden=128) if use_gnn
-                        else CatanPolicy.load(snapshot_anchor, input_dim=FEATURE_DIM, hidden=128))
+        _anchor_snap = GNNCatanPolicy.load(snapshot_anchor, hidden=128)
         _anchor_snap.eval()
         for p_param in _anchor_snap.parameters():
             p_param.requires_grad_(False)
@@ -1039,26 +979,19 @@ def train(
                 snapshot_pool.pop(evict_idx)
             print(f"\n  [self-play] snapshot saved  pool={len(snapshot_pool)}")
 
-        if use_curriculum:
-            snap_policy = rng.choice(snapshot_pool) if (self_play and snapshot_pool) else None
-            rl_alpha    = SELF_PLAY_ALPHA if (self_play and snapshot_pool) else 0.0
-            opponents = scheduler.make_opponents(
-                step=ep, game_seed=ep_seed,
-                recent_winrate=last_eval_vs_random,
-                rl_policy=snap_policy,
-                rl_alpha=rl_alpha,
-            )
-        elif mixed:
-            opponents = make_opponents(ep_seed, n_heuristic=0, mixed=True, mixed_rng=mixed_rng)
-        else:
-            opponents = make_opponents(ep_seed, n_heuristic=n_heuristic_override)
+        snap_policy = rng.choice(snapshot_pool) if (self_play and snapshot_pool) else None
+        rl_alpha    = SELF_PLAY_ALPHA if (self_play and snapshot_pool) else 0.0
+        opponents = scheduler.make_opponents(
+            step=ep, game_seed=ep_seed,
+            recent_winrate=last_eval_vs_random,
+            rl_policy=snap_policy,
+            rl_alpha=rl_alpha,
+        )
 
         eps = epsilon_schedule(ep, ramp_steps=eps_ramp_steps)
         won, rl_agent, _, _ = run_one_game(policy, seed=ep_seed, opponents=opponents, training=True, gamma=gamma, epsilon=eps)
 
         lp, vs, rw, ent, head_ents, ppo_data, ep_metrics = rl_agent.finish_episode(won)
-        if no_shaping:
-            rw = [0.0] * (len(rw) - 1) + rw[-1:]
 
         # Accumulate into the PPO batch
         batch_lp.extend(lp)
@@ -1095,7 +1028,7 @@ def train(
         elapsed = time.time() - t0
         rate    = ep / elapsed
         eta     = (num_episodes - ep) / rate if rate > 0 else 0
-        curr_tag = f"  {scheduler.label(ep)}" if use_curriculum else ""
+        curr_tag = f"  {scheduler.label(ep)}"
         loss_str = f"loss={update_info.get('loss', 0):+.3f}" if update_info else "accumulating..."
         print(
             f"\r  ep {ep:5d}/{num_episodes}  {'WIN' if won else 'loss'}  "
@@ -1113,7 +1046,7 @@ def train(
             r_metrics = evaluate_vs_random(policy, n_games=800, seed_offset=ep)
             last_eval_vs_random = r_metrics["win_rate"]
 
-            curr_metrics = scheduler.get_metrics(ep) if use_curriculum else {"alpha": 1.0, "rolling_avg_heuristic": 0.0}
+            curr_metrics = scheduler.get_metrics(ep)
             alpha = curr_metrics["alpha"]
             avg_h = curr_metrics["rolling_avg_heuristic"]
 
@@ -1125,20 +1058,13 @@ def train(
                 flush=True,
             )
 
-            if use_curriculum:
-                dist = curr_metrics.get("h_distribution", {})
-                print(f"  H-dist: {dist}", flush=True)
+            dist = curr_metrics.get("h_distribution", {})
+            print(f"  H-dist: {dist}", flush=True)
 
             # Policy diagnostics from the aggregated training window
             diag = aggregator.build_report()
             MetricsAggregator.print_report(diag)
             aggregator.reset()
-
-            wr_llm = float("nan")
-            if llm_model and llm_eval_every > 0 and ep % llm_eval_every == 0:
-                print(f"  [ep={ep}] running LLM eval ({llm_model})…", flush=True)
-                wr_llm = evaluate_vs_llm(policy, llm_model, n_games=20)
-                print(f"  [ep={ep}] vs_llm={wr_llm:.2%}", flush=True)
 
             def _f(v, fmt=".4f"): return format(v, fmt) if isinstance(v, float) else ""
 
@@ -1158,8 +1084,6 @@ def train(
                 # Random diagnostic
                 "vs_random_winrate":      _f(r_metrics["win_rate"]),
                 "vs_random_avg_vp":       _f(r_metrics["avg_vp"], ".3f"),
-                # LLM eval
-                "vs_llm_winrate":         _f(wr_llm) if not (wr_llm != wr_llm) else "",
                 # Policy diagnostics — legacy normalised entropy
                 "ent_type":               _f(diag.get("ent_type", 0.0), ".3f"),
                 "ent_vertex":             _f(diag.get("ent_vertex", 0.0), ".3f"),
@@ -1199,78 +1123,51 @@ def train(
                 w.writeheader()
                 w.writerows(csv_rows)
 
-            # Save checkpoint; update best using primary benchmark (vs heuristic)
-            policy.save(os.path.join(checkpoint_dir, f"rl_episode_{ep}.pt"))
-            if h_metrics["win_rate"] > best_win_rate:
-                best_win_rate = h_metrics["win_rate"]
-                policy.save(os.path.join(checkpoint_dir, "rl_best.pt"))
-                print(f"  *** New best vs heuristic: {best_win_rate:.2%} → rl_best.pt ***")
-            # Also track best vs_random — visible indicator of regression
-            if r_metrics["win_rate"] > best_vs_random:
-                best_vs_random = r_metrics["win_rate"]
-                policy.save(os.path.join(checkpoint_dir, "rl_best_random.pt"))
-                print(f"  *** New best vs random:    {best_vs_random:.2%} → rl_best_random.pt ***")
+            # Periodic checkpoint + rolling latest; update bests if improved
+            run.save_checkpoint(policy, ep)
+            run.save_latest(policy)
+            run.save_if_best(policy, h_metrics["win_rate"], r_metrics["win_rate"])
 
-    print(f"\nDone. Best win rate vs heuristic: {best_win_rate:.2%}")
-    policy.save(os.path.join(checkpoint_dir, "rl_final.pt"))
-    print(f"Final checkpoint: {checkpoint_dir}/rl_final.pt")
-    print(f"Win-rate log:     {log_path}")
-    plot_training_curve(log_path)
+    run.save_latest(policy)
+    run.finalize()
+    print(f"\nDone.  Best vs heuristic: {run._best_heuristic:.2%}  |  Best vs random: {run._best_random:.2%}")
+    print(f"Run directory: {run.run_dir}")
+    print(f"  best.pt:     {run.best_path}")
+    print(f"  latest.pt:   {run.latest_path}")
+    print(f"  log:         {run.log_path}")
+    plot_training_curve(str(log_path))
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────
 
 def main() -> None:
     p = argparse.ArgumentParser(description="Train RL Catan agent")
-    p.add_argument("--games", type=int, default=2000, help="Training episodes")
-    p.add_argument("--eval-every", type=int, default=1000)
-    p.add_argument("--llm-eval-every", type=int, default=0,
-                   help="Evaluate vs LLM every N episodes (0 = never during training)")
-    p.add_argument("--vs-llm", metavar="MODEL", default=None,
-                   help="Ollama model to evaluate against (e.g. llama3.1:8b)")
-    p.add_argument("--lr", type=float, default=3e-4)
-    p.add_argument("--gamma", type=float, default=0.995)
-    p.add_argument("--checkpoint-dir", default="checkpoints")
-    p.add_argument("--resume", metavar="PATH", default=None,
-                   help="Resume training from a .pt checkpoint (e.g. checkpoints/rl_best_random.pt).")
-    p.add_argument("--seed", type=int, default=42)
-    p.add_argument("--no-shaping", action="store_true",
-                   help="Disable VP-shaping rewards (sparse reward only)")
-    # Opponent mode — mutually exclusive; default is continuous curriculum
-    opp = p.add_mutually_exclusive_group()
-    opp.add_argument("--heuristic", type=int, metavar="N", default=None,
-                     help="Override curriculum: always use N heuristic opponents (0–3).")
-    opp.add_argument("--mixed", action="store_true",
-                     help="Override curriculum: assign each seat 50/50 heuristic/random.")
+    p.add_argument("--games",            type=int,   default=2000,
+                   help="Training episodes")
+    p.add_argument("--eval-every",       type=int,   default=1000)
+    p.add_argument("--resume",           metavar="PATH", default=None,
+                   help="Resume from a .pt checkpoint (e.g. checkpoints/rl_best.pt).")
+    p.add_argument("--entropy-start-ep", type=int,   default=0,
+                   help="Offset entropy schedule when resuming (use ~10000).")
     # Curriculum tuning
-    p.add_argument("--ramp-steps", type=int, default=80_000,
-                   help="Episodes to ramp alpha from 0→1 (default 80,000).")
-    p.add_argument("--cap-thresholds", type=int, nargs=3, metavar=("A", "B", "C"),
+    p.add_argument("--ramp-steps",       type=int,   default=80_000,
+                   help="Episodes to ramp alpha 0→1 (default 80,000).")
+    p.add_argument("--cap-thresholds",   type=int,   nargs=3, metavar=("A", "B", "C"),
                    default=None,
-                   help="Step thresholds for heuristic caps 1,2,3 (default: 0 10000 30000).")
-    p.add_argument("--eps-ramp-steps", type=int, default=EPS_RAMP_STEPS,
-                   help="Episodes to decay heuristic epsilon from 1.0→0.0 (default 25,000).")
-    p.add_argument("--gnn", action="store_true",
-                   help="Use GNN policy (GNNCatanPolicy) instead of flat MLP.")
-    p.add_argument("--ppo-epochs", type=int, default=PPO_EPOCHS,
-                   help=f"PPO gradient steps per collected batch (default {PPO_EPOCHS}).")
-    p.add_argument("--clip-eps", type=float, default=CLIP_EPS,
-                   help=f"PPO probability ratio clip bound (default {CLIP_EPS}).")
-    p.add_argument("--bc-reference", metavar="PATH", default=None,
-                   help="Frozen BC policy (.pt) to anchor RL via KL regularisation.")
-    p.add_argument("--entropy-start-ep", type=int, default=0,
-                   help="Offset entropy schedule so resumed policies don't restart at 0.05. "
-                        "Set to ~10000 when resuming a trained checkpoint.")
-    p.add_argument("--self-play", action="store_true",
-                   help="Enable frozen-snapshot self-play opponents (saves snapshot every "
-                        f"{SNAPSHOT_EVERY:,} episodes, pool size {SNAPSHOT_POOL_MAX}).")
-    p.add_argument("--snapshot-anchor", metavar="PATH", default=None,
-                   help="Path to a .pt checkpoint to keep permanently in the self-play "
-                        "pool (never evicted). Use the best historical checkpoint.")
+                   help="Step thresholds for heuristic caps 1,2,3.")
+    p.add_argument("--eps-ramp-steps",   type=int,   default=EPS_RAMP_STEPS,
+                   help=f"Episodes to decay ε-greedy teacher 1→0 (default {EPS_RAMP_STEPS}).")
+    # PPO hyperparameters
+    p.add_argument("--ppo-epochs",       type=int,   default=PPO_EPOCHS,
+                   help=f"PPO gradient steps per batch (default {PPO_EPOCHS}).")
+    p.add_argument("--clip-eps",         type=float, default=CLIP_EPS,
+                   help=f"PPO clip bound (default {CLIP_EPS}).")
+    # Self-play
+    p.add_argument("--self-play",        action="store_true",
+                   help=f"Enable frozen-snapshot self-play (snapshot every {SNAPSHOT_EVERY:,} eps).")
+    p.add_argument("--snapshot-anchor",  metavar="PATH", default=None,
+                   help="Checkpoint kept permanently in the self-play pool.")
     args = p.parse_args()
-
-    if args.heuristic is not None and not 0 <= args.heuristic <= 3:
-        p.error("--heuristic must be between 0 and 3")
 
     cap_schedule = None
     if args.cap_thresholds:
@@ -1280,26 +1177,15 @@ def main() -> None:
     train(
         num_episodes=args.games,
         eval_every=args.eval_every,
-        llm_eval_every=args.llm_eval_every,
-        llm_model=args.vs_llm,
-        lr=args.lr,
-        gamma=args.gamma,
-        checkpoint_dir=args.checkpoint_dir,
         resume=args.resume,
-        seed=args.seed,
-        no_shaping=args.no_shaping,
-        n_heuristic_override=args.heuristic,
-        mixed=args.mixed,
+        entropy_start_ep=args.entropy_start_ep,
         ramp_steps=args.ramp_steps,
         cap_schedule=cap_schedule,
         eps_ramp_steps=args.eps_ramp_steps,
-        bc_reference=args.bc_reference,
-        use_gnn=args.gnn,
-        entropy_start_ep=args.entropy_start_ep,
-        self_play=args.self_play,
-        snapshot_anchor=args.snapshot_anchor,
         ppo_epochs=args.ppo_epochs,
         clip_eps=args.clip_eps,
+        self_play=args.self_play,
+        snapshot_anchor=args.snapshot_anchor,
     )
 
 

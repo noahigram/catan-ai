@@ -139,7 +139,7 @@ class CurriculumScheduler:
         rl_alpha: float = 0.0,    # probability of self-play seat (0 = disabled)
     ) -> List:
         """Build 3 opponent agent objects for this game."""
-        from agents import RandomAgent
+        from random_agent import RandomAgent
         from heuristic_agent import HeuristicAgent
 
         types = self.sample_types(step, recent_winrate=recent_winrate, rl_alpha=rl_alpha)

@@ -496,11 +496,11 @@ def main() -> None:
     game = CatanGame(seed=seed)
 
     # Build per-seat agents
-    from agents import RandomAgent
+    from random_agent import RandomAgent
     agents = [RandomAgent(pid=i, seed=seed * 17 + i * 31) for i in range(4)]
 
     if rl_checkpoint:
-        from rl_policy import CatanPolicy, FEATURE_DIM
+        from policy import CatanPolicy, FEATURE_DIM
         from rl_agent import RLAgent
         policy = CatanPolicy.load(rl_checkpoint, input_dim=FEATURE_DIM, hidden=128)
         for seat in rl_seats:

@@ -9,7 +9,7 @@ import webbrowser
 from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Optional, Tuple
 
-from agents import RandomAgent
+from random_agent import RandomAgent
 from game import CatanGame, Phase
 
 

@@ -12,40 +12,9 @@ import time
 from collections import defaultdict
 from typing import List
 
-from agents import RandomAgent
+from random_agent import RandomAgent
 from heuristic_agent import HeuristicAgent
-from game import CatanGame, Phase
-
-
-# ── Game runner ───────────────────────────────────────────────────────────────
-
-def run_game(agents: List, seed: int) -> int:
-    """Run a full game. Returns winning pid, or -1 if turn limit reached."""
-    game = CatanGame(seed=seed)
-
-    while game.phase == Phase.ROLL_FOR_ORDER:
-        for pid in list(game._order_pending):
-            agents[pid].act(game)
-
-    while game.phase in (Phase.SETUP_SETTLEMENT, Phase.SETUP_ROAD):
-        if game.active_player:
-            agents[game.active_player.pid].act(game)
-
-    steps = 0
-    while game.phase != Phase.GAME_OVER and steps < 3000:
-        steps += 1
-        phase = game.phase
-        if phase == Phase.ROLL:
-            agents[game.active_player.pid].act(game)
-        elif phase == Phase.DISCARD:
-            for dp in list(game._must_discard.keys()):
-                agents[dp].act(game)
-        elif phase in (Phase.MOVE_ROBBER, Phase.STEAL):
-            agents[game.active_player.pid].act(game)
-        elif phase == Phase.ACTION:
-            agents[game.active_player.pid].act(game)
-
-    return game.winner.pid if game.winner else -1
+from game import CatanGame, Phase, run_game
 
 
 # ── Main diagnostic ───────────────────────────────────────────────────────────
@@ -78,7 +47,7 @@ def main() -> None:
                 else RandomAgent(pid=pid, seed=s)
             )
 
-        winner_pid = run_game(agents, game_seed)
+        winner_pid = run_game(CatanGame(seed=game_seed), agents)
 
         h_games_in_seat[h_seat] += 1
         if winner_pid < 0:
