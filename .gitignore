@@ -4,4 +4,3 @@ runs/
 __pycache__/
 .claude/
 *.pyc
-images/
