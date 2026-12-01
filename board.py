@@ -25,6 +25,11 @@ class PortType(Enum):
     ORE = "2:1 Ore"
 
 
+_ROLL_PROB: Dict[int, int] = {
+    2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 8: 5, 9: 4, 10: 3, 11: 2, 12: 1,
+}
+
+
 @dataclass
 class Tile:
     q: int

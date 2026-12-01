@@ -1,0 +1,2 @@
+# Pinned to the versions this project was developed and tested with.
+torch==2.11.0

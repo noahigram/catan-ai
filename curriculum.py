@@ -51,15 +51,19 @@ class CurriculumConfig:
     """All tunable knobs for the continuous curriculum."""
 
     # How many training steps to ramp alpha from 0 → 1
-    ramp_steps: int = 50_000
+    ramp_steps: int = 200_000
 
     # List of (step_threshold, max_heuristic_per_game).
     # At each step the highest satisfied threshold determines the cap.
     cap_schedule: List[Tuple[int, int]] = field(default_factory=lambda: [
-        (0,      1),   # 0 – 10k steps: at most 1 heuristic
-        (10_000, 2),   # 10k – 30k:     at most 2 heuristics
-        (30_000, 3),   # 30k+:           up to 3 heuristics
+        (0,        1),   # gate handles early suppression; max 1 heuristic once gate opens
+        (30_000,   2),   # 30k+: at most 2 heuristics
+        (70_000,   3),   # 70k+: up to 3 heuristics
     ])
+
+    # Performance gate: heuristic opponents are suppressed until recent
+    # vs_random win rate reaches this threshold.  0.0 disables the gate.
+    min_random_winrate_gate: float = 0.70
 
     # Rolling window size used by the logger
     log_window: int = 200
@@ -75,6 +79,7 @@ class CurriculumScheduler:
         self.cfg    = config
         self._rng   = random.Random(seed)
         self._logger = CurriculumLogger(window=config.log_window)
+        self._gate_open: bool = False   # hysteresis state: True once opened
 
     # ── Core difficulty ───────────────────────────────────────────────────────
 
@@ -92,11 +97,25 @@ class CurriculumScheduler:
 
     # ── Sampling ──────────────────────────────────────────────────────────────
 
-    def sample_types(self, step: int) -> List[OpponentType]:
-        """Sample 3 opponent types, respecting alpha and the heuristic cap.
+    def sample_types(
+        self,
+        step: int,
+        recent_winrate: float = 0.0,
+        rl_alpha: float = 0.0,    # probability that each non-heuristic slot is RL_SNAPSHOT
+    ) -> List[OpponentType]:
+        """Sample 3 opponent types, respecting alpha, the heuristic cap, the
+        performance gate, and optional self-play probability.
 
-        Each slot is an independent Bernoulli(alpha) draw, clipped to the cap.
+        rl_alpha > 0 enables self-play: non-heuristic slots become RL_SNAPSHOT
+        with probability rl_alpha (requires a snapshot pool in the caller).
         """
+        # One-way performance gate.
+        if self.cfg.min_random_winrate_gate > 0.0:
+            if not self._gate_open and recent_winrate >= self.cfg.min_random_winrate_gate:
+                self._gate_open = True
+            if not self._gate_open:
+                return [OpponentType.RANDOM] * 3
+
         a   = self.alpha(step)
         cap = self.max_heuristic(step)
         types: List[OpponentType] = []
@@ -105,6 +124,8 @@ class CurriculumScheduler:
             if h_count < cap and self._rng.random() < a:
                 types.append(OpponentType.HEURISTIC)
                 h_count += 1
+            elif rl_alpha > 0.0 and self._rng.random() < rl_alpha:
+                types.append(OpponentType.RL_SNAPSHOT)
             else:
                 types.append(OpponentType.RANDOM)
         return types
@@ -113,16 +134,15 @@ class CurriculumScheduler:
         self,
         step: int,
         game_seed: int,
-        rl_policy=None,   # pass a frozen CatanPolicy to enable RL_SNAPSHOT seats
+        rl_policy=None,           # frozen policy snapshot for RL_SNAPSHOT seats
+        recent_winrate: float = 0.0,
+        rl_alpha: float = 0.0,    # probability of self-play seat (0 = disabled)
     ) -> List:
-        """Build 3 opponent agent objects for this game.
-
-        Seat order is shuffled per game to prevent positional bias.
-        """
-        from agents import RandomAgent
+        """Build 3 opponent agent objects for this game."""
+        from random_agent import RandomAgent
         from heuristic_agent import HeuristicAgent
 
-        types = self.sample_types(step)
+        types = self.sample_types(step, recent_winrate=recent_winrate, rl_alpha=rl_alpha)
         random.Random(game_seed + 17).shuffle(types)   # randomise seat assignment
 
         opponents = []

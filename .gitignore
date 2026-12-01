@@ -1,0 +1,6 @@
+checkpoints/
+runs/
+.venv/
+__pycache__/
+.claude/
+*.pyc

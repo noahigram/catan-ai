@@ -805,3 +805,36 @@ class CatanGame:
                 self.players[current].has_largest_army = False
                 self.players[pid].has_largest_army = True
                 self._largest_army_holder = pid
+
+
+# ── Standalone game runner ────────────────────────────────────────────────────
+
+def run_game(game: "CatanGame", agents: list, max_steps: int = 3000) -> int:
+    """Advance a game to completion using the provided agent list.
+
+    Returns the winning player pid, or -1 if the turn limit is reached.
+    Agents are duck-typed: any object with an act(game) method is valid.
+    """
+    while game.phase == Phase.ROLL_FOR_ORDER:
+        for pid in list(game._order_pending):
+            agents[pid].act(game)
+
+    while game.phase in (Phase.SETUP_SETTLEMENT, Phase.SETUP_ROAD):
+        if game.active_player:
+            agents[game.active_player.pid].act(game)
+
+    steps = 0
+    while game.phase != Phase.GAME_OVER and steps < max_steps:
+        steps += 1
+        phase = game.phase
+        if phase == Phase.ROLL:
+            agents[game.active_player.pid].act(game)
+        elif phase == Phase.DISCARD:
+            for dp in list(game._must_discard.keys()):
+                agents[dp].act(game)
+        elif phase in (Phase.MOVE_ROBBER, Phase.STEAL):
+            agents[game.active_player.pid].act(game)
+        elif phase == Phase.ACTION:
+            agents[game.active_player.pid].act(game)
+
+    return game.winner.pid if game.winner else -1
