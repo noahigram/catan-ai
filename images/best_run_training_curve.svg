@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="624" viewBox="0 0 880 624" font-family="system-ui,-apple-system,Segoe UI,sans-serif">
+<title>Best training run: win rate over 100,000 episodes</title>
+<style>
+.bg{fill:#ffffff}.ink{fill:#191919}.ink2{fill:#666666}.grid{stroke:#e7e7e7}.base{stroke:#c2c2c2}
+.s1{stroke:#257de0}.f1{fill:#257de0}.s2{stroke:#f47230}.ref{stroke:#666666}.ring{stroke:#ffffff}
+@media (prefers-color-scheme: dark){
+.bg{fill:#191919}.ink{fill:#efefef}.ink2{fill:#9c9c9c}.grid{stroke:#303030}.base{stroke:#474747}
+.s1{stroke:#338ced}.f1{fill:#338ced}.s2{stroke:#e76624}.ref{stroke:#9c9c9c}.ring{stroke:#191919}}
+text{font-size:12px}.t{font-size:16px;font-weight:600}.st{font-size:13px}
+.line{fill:none;stroke-width:2;stroke-linejoin:round;stroke-linecap:round}
+</style>
+<rect class="bg" width="880" height="624" rx="8"/>
+<text class="ink t" x="64" y="30">Best training run: win rate peaked early, then fell as opponents got harder</text>
+<text class="ink2 st" x="64" y="52">GNN + PPO agent, evaluated every 1,000 episodes (500 games vs heuristic, 800 vs random)</text>
+<line class="base" x1="64" x2="730" y1="400.0" y2="400.0" stroke-width="1"/>
+<text class="ink2" x="56" y="404.0" text-anchor="end">0%</text>
+<line class="grid" x1="64" x2="730" y1="325.0" y2="325.0" stroke-width="1"/>
+<text class="ink2" x="56" y="329.0" text-anchor="end">25%</text>
+<line class="grid" x1="64" x2="730" y1="250.0" y2="250.0" stroke-width="1"/>
+<text class="ink2" x="56" y="254.0" text-anchor="end">50%</text>
+<line class="grid" x1="64" x2="730" y1="175.0" y2="175.0" stroke-width="1"/>
+<text class="ink2" x="56" y="179.0" text-anchor="end">75%</text>
+<line class="grid" x1="64" x2="730" y1="100.0" y2="100.0" stroke-width="1"/>
+<text class="ink2" x="56" y="104.0" text-anchor="end">100%</text>
+<text class="ink2" x="64" y="90">Win rate</text>
+<line class="ref" x1="64" x2="730" y1="325.0" y2="325.0" stroke-width="1" stroke-dasharray="4 4"/>
+<text class="ink2" x="738" y="329.0">25% = parity</text>
+<path class="line s2" d="M70.7,251.5 L77.3,163.8 L84.0,124.8 L90.6,102.2 L97.3,106.0 L104.0,106.4 L110.6,111.6 L117.3,109.0 L123.9,101.9 L130.6,112.8 L137.3,103.7 L143.9,106.4 L150.6,103.7 L157.2,109.0 L163.9,113.9 L170.6,106.7 L177.2,101.5 L183.9,107.5 L190.5,113.5 L197.2,101.9 L203.9,117.6 L210.5,102.6 L217.2,107.5 L223.8,102.6 L230.5,104.9 L237.2,106.4 L243.8,104.5 L250.5,113.9 L257.1,120.6 L263.8,103.4 L270.5,106.7 L277.1,120.2 L283.8,106.4 L290.4,133.8 L297.1,107.1 L303.8,110.1 L310.4,109.0 L317.1,110.1 L323.7,116.5 L330.4,106.0 L337.1,104.9 L343.7,103.4 L350.4,104.5 L357.0,108.6 L363.7,106.7 L370.4,131.9 L377.0,111.6 L383.7,113.9 L390.3,108.6 L397.0,109.8 L403.7,114.6 L410.3,265.8 L417.0,149.5 L423.6,108.2 L430.3,110.5 L437.0,109.8 L443.6,106.0 L450.3,112.8 L456.9,106.7 L463.6,106.0 L470.3,108.6 L476.9,109.4 L483.6,253.0 L490.2,234.6 L496.9,318.6 L503.6,151.0 L510.2,146.5 L516.9,118.0 L523.5,119.1 L530.2,108.2 L536.9,110.5 L543.5,112.0 L550.2,108.6 L556.8,110.5 L563.5,114.2 L570.2,109.4 L576.8,113.1 L583.5,138.2 L590.1,119.9 L596.8,118.8 L603.5,110.5 L610.1,108.2 L616.8,110.9 L623.4,107.5 L630.1,109.4 L636.8,115.4 L643.4,108.2 L650.1,172.4 L656.7,112.0 L663.4,110.1 L670.1,104.9 L676.7,108.2 L683.4,104.5 L690.0,115.0 L696.7,107.9 L703.4,118.4 L710.0,106.4 L716.7,103.4 L723.3,104.9 L730.0,244.0"/>
+<path class="line s1" d="M70.7,393.4 L77.3,377.2 L84.0,370.6 L90.6,338.2 L97.3,353.2 L104.0,347.2 L110.6,342.4 L117.3,348.4 L123.9,346.0 L130.6,353.8 L137.3,321.4 L143.9,343.0 L150.6,337.6 L157.2,344.2 L163.9,346.6 L170.6,338.8 L177.2,328.0 L183.9,346.6 L190.5,356.2 L197.2,339.4 L203.9,373.6 L210.5,340.6 L217.2,346.0 L223.8,341.8 L230.5,358.6 L237.2,356.8 L243.8,359.2 L250.5,373.6 L257.1,367.0 L263.8,342.4 L270.5,354.4 L277.1,378.4 L283.8,355.0 L290.4,361.6 L297.1,349.6 L303.8,349.0 L310.4,342.4 L317.1,339.4 L323.7,343.0 L330.4,329.8 L337.1,346.0 L343.7,349.6 L350.4,345.4 L357.0,356.2 L363.7,343.0 L370.4,378.4 L377.0,360.4 L383.7,357.4 L390.3,364.6 L397.0,360.4 L403.7,363.4 L410.3,392.8 L417.0,370.6 L423.6,356.8 L430.3,352.0 L437.0,370.6 L443.6,364.6 L450.3,368.8 L456.9,344.2 L463.6,361.0 L470.3,335.8 L476.9,353.8 L483.6,368.2 L490.2,360.4 L496.9,393.4 L503.6,371.8 L510.2,353.8 L516.9,354.4 L523.5,350.8 L530.2,356.2 L536.9,347.2 L543.5,358.0 L550.2,358.6 L556.8,355.6 L563.5,358.0 L570.2,357.4 L576.8,352.6 L583.5,370.6 L590.1,375.4 L596.8,355.6 L603.5,352.0 L610.1,349.6 L616.8,357.4 L623.4,361.0 L630.1,356.8 L636.8,359.8 L643.4,358.6 L650.1,396.4 L656.7,379.6 L663.4,360.4 L670.1,347.8 L676.7,352.0 L683.4,343.0 L690.0,359.2 L696.7,346.6 L703.4,353.2 L710.0,340.0 L716.7,350.2 L723.3,344.8 L730.0,397.0"/>
+<line class="s2" x1="738" x2="752" y1="109.0" y2="109.0" stroke-width="2"/>
+<text class="ink" x="758" y="113.0">vs 3 random</text>
+<line class="s1" x1="738" x2="752" y1="355.0" y2="355.0" stroke-width="2"/>
+<text class="ink" x="758" y="359.0">vs 3 heuristic</text>
+<circle class="f1 ring" cx="137.3" cy="321.4" r="5" stroke-width="2"/>
+<text class="ink" x="147.3" y="311.4" font-weight="600">Peak 26.2% at episode 11,000 (saved as best.pt)</text>
+<line class="base" x1="64" x2="730" y1="572.0" y2="572.0" stroke-width="1"/>
+<text class="ink2" x="56" y="576.0" text-anchor="end">0</text>
+<line class="grid" x1="64" x2="730" y1="535.3" y2="535.3" stroke-width="1"/>
+<text class="ink2" x="56" y="539.3" text-anchor="end">1</text>
+<line class="grid" x1="64" x2="730" y1="498.7" y2="498.7" stroke-width="1"/>
+<text class="ink2" x="56" y="502.7" text-anchor="end">2</text>
+<line class="grid" x1="64" x2="730" y1="462.0" y2="462.0" stroke-width="1"/>
+<text class="ink2" x="56" y="466.0" text-anchor="end">3</text>
+<text class="ink2" x="64" y="452">Average heuristic opponents per training game (curriculum)</text>
+<path class="line s1" d="M70.7,572.0 L77.3,572.0 L84.0,569.8 L90.6,569.8 L97.3,569.2 L104.0,568.9 L110.6,566.7 L117.3,567.8 L123.9,565.6 L130.6,565.4 L137.3,563.2 L143.9,564.9 L150.6,563.6 L157.2,562.1 L163.9,562.8 L170.6,561.2 L177.2,560.3 L183.9,560.5 L190.5,559.9 L197.2,557.7 L203.9,556.8 L210.5,559.4 L217.2,555.1 L223.8,557.5 L230.5,556.8 L237.2,557.5 L243.8,556.8 L250.5,554.8 L257.1,554.2 L263.8,553.7 L270.5,549.3 L277.1,546.1 L283.8,548.0 L290.4,544.3 L297.1,546.1 L303.8,548.0 L310.4,544.1 L317.1,543.4 L323.7,541.2 L330.4,543.2 L337.1,544.5 L343.7,541.8 L350.4,541.4 L357.0,541.8 L363.7,539.4 L370.4,539.2 L377.0,540.1 L383.7,539.9 L390.3,538.1 L397.0,536.8 L403.7,537.0 L410.3,538.5 L417.0,534.4 L423.6,534.2 L430.3,535.3 L437.0,531.1 L443.6,532.8 L450.3,533.7 L456.9,532.6 L463.6,529.5 L470.3,526.0 L476.9,531.3 L483.6,528.5 L490.2,527.5 L496.9,524.7 L503.6,527.8 L510.2,527.1 L516.9,526.4 L523.5,520.7 L530.2,524.3 L536.9,524.5 L543.5,515.2 L550.2,519.4 L556.8,513.3 L563.5,519.4 L570.2,515.4 L576.8,521.4 L583.5,515.4 L590.1,513.9 L596.8,514.4 L603.5,512.4 L610.1,512.6 L616.8,509.7 L623.4,511.3 L630.1,507.3 L636.8,511.5 L643.4,511.7 L650.1,507.8 L656.7,506.0 L663.4,506.6 L670.1,503.2 L676.7,503.4 L683.4,503.4 L690.0,503.6 L696.7,505.4 L703.4,502.9 L710.0,500.5 L716.7,504.2 L723.3,498.1 L730.0,500.1"/>
+<text class="ink2" x="64.0" y="590" text-anchor="middle">0k</text>
+<text class="ink2" x="197.2" y="590" text-anchor="middle">20k</text>
+<text class="ink2" x="330.4" y="590" text-anchor="middle">40k</text>
+<text class="ink2" x="463.6" y="590" text-anchor="middle">60k</text>
+<text class="ink2" x="596.8" y="590" text-anchor="middle">80k</text>
+<text class="ink2" x="730.0" y="590" text-anchor="middle">100k</text>
+<text class="ink2" x="397.0" y="612" text-anchor="middle">Training episodes</text>
+</svg>
